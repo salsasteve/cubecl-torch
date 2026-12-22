@@ -256,10 +256,12 @@ fn validated_indices(
     })?;
 
     bytes[..byte_len]
-        .chunks_exact(std::mem::size_of::<i32>())
+        .as_chunks::<{ std::mem::size_of::<i32>() }>()
+        .0
+        .iter()
         .enumerate()
         .map(|(position, word)| {
-            let value = i32::from_ne_bytes(word.try_into().unwrap());
+            let value = i32::from_ne_bytes(*word);
             let normalized = if allow_negative && value < 0 {
                 i64::from(value) + axis_size
             } else {

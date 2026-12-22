@@ -336,9 +336,11 @@ impl CubeTensor {
             }
             DType::I64 => {
                 let packed = bytes
-                    .chunks_exact(8)
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
                     .map(|chunk| {
-                        let value = i64::from_ne_bytes(chunk.try_into().unwrap());
+                        let value = i64::from_ne_bytes(*chunk);
                         i32::try_from(value).map_err(|_| CubeTorchError::ShapeMismatch {
                             op: "from_host_bytes".to_string(),
                             detail: format!(
@@ -351,15 +353,19 @@ impl CubeTensor {
             }
             DType::F16 => {
                 let packed: Vec<f32> = bytes
-                    .chunks_exact(2)
-                    .map(|chunk| half::f16::from_ne_bytes(chunk.try_into().unwrap()).to_f32())
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|chunk| half::f16::from_ne_bytes(*chunk).to_f32())
                     .collect();
                 runtime.upload_bytes(bytemuck::cast_slice(&packed))
             }
             DType::BF16 => {
                 let packed: Vec<f32> = bytes
-                    .chunks_exact(2)
-                    .map(|chunk| half::bf16::from_ne_bytes(chunk.try_into().unwrap()).to_f32())
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|chunk| half::bf16::from_ne_bytes(*chunk).to_f32())
                     .collect();
                 runtime.upload_bytes(bytemuck::cast_slice(&packed))
             }
