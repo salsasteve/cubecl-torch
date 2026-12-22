@@ -396,6 +396,8 @@ def main() -> None:
     else:
         corpus = DEFAULT_CORPUS
     tokens = tokenizer.encode(corpus)
+    if not tokens:
+        raise ValueError("training corpus must not be empty")
     while len(tokens) < args.seq_len + 16:
         tokens = tokens + tokens
 

@@ -4,6 +4,7 @@
 use std::marker::PhantomData;
 
 use cubecl::prelude::*;
+use half::{bf16, f16};
 
 use crate::{
     error::{CubeTorchError, Result},
@@ -346,6 +347,14 @@ fn binary_bool_and_broadcast_kernel(
     }
 }
 
+/// Integer bitwise complement kernel.
+#[cube(launch_unchecked)]
+fn unary_i32_not_kernel(input: &[i32], out: &mut [i32]) {
+    if ABSOLUTE_POS < out.len() {
+        out[ABSOLUTE_POS] = !input[ABSOLUTE_POS];
+    }
+}
+
 /// Boolean unary NOT kernel (`logical_not` / `bitwise_not` on `Bool`).
 #[cube(launch_unchecked)]
 fn unary_bool_not_kernel(input: &[u32], out: &mut [u32]) {
@@ -376,13 +385,14 @@ fn scalar_f32_kernel(input: &[f32], out: &mut [f32], scalar: f32, #[comptime] ki
             1u32 => x - scalar,
             2u32 => x * scalar,
             3u32 => x / scalar,
-            _ => {
+            4u32 => {
                 if scalar == 2.0f32 {
                     x * x
                 } else {
                     x.powf(scalar)
                 }
             }
+            _ => x % scalar,
         };
     }
 }
@@ -596,6 +606,29 @@ fn where_u32_broadcast_kernel(
             x[x_idx as usize]
         } else {
             y[y_idx as usize]
+        };
+    }
+}
+
+/// Rounds device `f32` values to the requested half-precision format and back.
+#[cube(launch_unchecked)]
+fn cast_float_round_kernel(input: &[f32], out: &mut [f32], #[comptime] bf16_target: bool) {
+    let mut f16_values = Shared::<[f16]>::new_slice(256usize);
+    let mut bf16_values = Shared::<[bf16]>::new_slice(256usize);
+    if ABSOLUTE_POS < out.len() {
+        let value = input[ABSOLUTE_POS];
+        if bf16_target {
+            bf16_values[UNIT_POS as usize] = bf16::cast_from(value);
+        } else {
+            f16_values[UNIT_POS as usize] = f16::cast_from(value);
+        }
+    }
+    sync_cube();
+    if ABSOLUTE_POS < out.len() {
+        out[ABSOLUTE_POS] = if bf16_target {
+            f32::cast_from(bf16_values[UNIT_POS as usize])
+        } else {
+            f32::cast_from(f16_values[UNIT_POS as usize])
         };
     }
 }
@@ -909,6 +942,17 @@ impl OpKernel for ScalarBinaryKernel {
         validate_contiguous(self.name, inputs)?;
         let input = inputs[0];
         let scalar = attrs.floats.first().copied().unwrap_or(0.0);
+        if matches!(input.dtype(), DType::I32 | DType::I64)
+            && (attrs.ints.is_empty() || self.kind == 3)
+        {
+            return Err(CubeTorchError::UnsupportedDType {
+                dtype: format!(
+                    "{} with floating-point scalar in '{}'; promote the input first",
+                    input.dtype().canonical_name(),
+                    self.name
+                ),
+            });
+        }
 
         let out = CubeTensor::empty(runtime, input.shape().to_vec(), input.dtype())?;
         if out.numel() == 0 {
@@ -917,7 +961,7 @@ impl OpKernel for ScalarBinaryKernel {
         let (cube_count, cube_dim) = launch_grid_1d(out.numel());
 
         match input.dtype() {
-            DType::F32 | DType::F16 | DType::BF16 if self.kind <= 4 => unsafe {
+            DType::F32 | DType::F16 | DType::BF16 if self.kind <= 4 || self.kind == 6 => unsafe {
                 scalar_f32_kernel::launch_unchecked(
                     runtime.client(),
                     cube_count,
@@ -983,6 +1027,16 @@ impl OpKernel for ClampKernel {
         let has_max = attrs.ints.get(1).copied().unwrap_or(0) != 0;
         let min_f64 = attrs.floats.first().copied().unwrap_or(0.0);
         let max_f64 = attrs.floats.get(1).copied().unwrap_or(0.0);
+        if matches!(input.dtype(), DType::I32 | DType::I64)
+            && (min_f64.fract() != 0.0 || max_f64.fract() != 0.0)
+        {
+            return Err(CubeTorchError::UnsupportedDType {
+                dtype: format!(
+                    "{} with fractional clamp bounds; promote the input first",
+                    input.dtype().canonical_name()
+                ),
+            });
+        }
 
         let out = CubeTensor::empty(runtime, input.shape().to_vec(), input.dtype())?;
         if out.numel() == 0 {
@@ -1049,6 +1103,15 @@ impl OpKernel for ScalarCmpKernel {
         validate_contiguous(self.name, inputs)?;
         let input = inputs[0];
         let scalar = attrs.floats.first().copied().unwrap_or(0.0);
+        if matches!(input.dtype(), DType::I32 | DType::I64 | DType::Bool) && attrs.ints.is_empty() {
+            return Err(CubeTorchError::UnsupportedDType {
+                dtype: format!(
+                    "{} with floating-point scalar in '{}'; promote the input first",
+                    input.dtype().canonical_name(),
+                    self.name
+                ),
+            });
+        }
         let out = CubeTensor::empty(runtime, input.shape().to_vec(), DType::Bool)?;
         if out.numel() == 0 {
             return Ok(out);
@@ -1106,6 +1169,16 @@ impl OpKernel for TensorCmpKernel {
         validate_contiguous(self.name, inputs)?;
         let lhs = inputs[0];
         let rhs = inputs[1];
+        if lhs.dtype() != rhs.dtype() {
+            return Err(CubeTorchError::UnsupportedDType {
+                dtype: format!(
+                    "{} vs {} in '{}'; promote operands first",
+                    lhs.dtype().canonical_name(),
+                    rhs.dtype().canonical_name(),
+                    self.name
+                ),
+            });
+        }
         let out_shape = CubeTensor::broadcast_shape(self.name, lhs.shape(), rhs.shape())?;
         let out = CubeTensor::empty(runtime, out_shape.clone(), DType::Bool)?;
         if out.numel() == 0 {
@@ -1178,24 +1251,41 @@ impl OpKernel for BoolNotKernel {
         validate_arity(self.name, inputs, 1)?;
         validate_contiguous(self.name, inputs)?;
         let input = inputs[0];
-        if input.dtype() != DType::Bool {
+        let integer_bitwise = self.name == "aten.bitwise_not.default"
+            && matches!(input.dtype(), DType::I32 | DType::I64);
+        if input.dtype() != DType::Bool && !integer_bitwise {
             return Err(CubeTorchError::UnsupportedDType {
                 dtype: format!("{} (in '{}')", input.dtype().canonical_name(), self.name),
             });
         }
-        let out = CubeTensor::empty(runtime, input.shape().to_vec(), DType::Bool)?;
+        let out_dtype = if integer_bitwise {
+            input.dtype()
+        } else {
+            DType::Bool
+        };
+        let out = CubeTensor::empty(runtime, input.shape().to_vec(), out_dtype)?;
         if out.numel() == 0 {
             return Ok(out);
         }
         let (cube_count, cube_dim) = launch_grid_1d(out.numel());
         unsafe {
-            unary_bool_not_kernel::launch_unchecked(
-                runtime.client(),
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(input.handle().clone(), input.numel()),
-                BufferArg::from_raw_parts(out.handle().clone(), out.numel()),
-            );
+            if integer_bitwise {
+                unary_i32_not_kernel::launch_unchecked(
+                    runtime.client(),
+                    cube_count,
+                    cube_dim,
+                    BufferArg::from_raw_parts(input.handle().clone(), input.numel()),
+                    BufferArg::from_raw_parts(out.handle().clone(), out.numel()),
+                );
+            } else {
+                unary_bool_not_kernel::launch_unchecked(
+                    runtime.client(),
+                    cube_count,
+                    cube_dim,
+                    BufferArg::from_raw_parts(input.handle().clone(), input.numel()),
+                    BufferArg::from_raw_parts(out.handle().clone(), out.numel()),
+                );
+            }
         }
         Ok(out)
     }
@@ -1398,11 +1488,9 @@ impl OpKernel for ToCopyKernel {
         if target == input.dtype() {
             return Ok(input.clone());
         }
-        // Floats (F32, F16, BF16) share identical 32-bit `f32` device storage;
-        // integers (I32, I64) share identical 32-bit `i32` device storage.
-        if (input.dtype().is_float() && target.is_float())
-            || (matches!(input.dtype(), DType::I32 | DType::I64)
-                && matches!(target, DType::I32 | DType::I64))
+        if (matches!(input.dtype(), DType::I32 | DType::I64)
+            && matches!(target, DType::I32 | DType::I64))
+            || (input.dtype().is_float() && target == DType::F32)
         {
             return Ok(input.relabel_dtype(target));
         }
@@ -1413,6 +1501,16 @@ impl OpKernel for ToCopyKernel {
         }
         let (cube_count, cube_dim) = launch_grid_1d(out.numel());
         match (input.dtype(), target) {
+            (DType::F32 | DType::F16 | DType::BF16, DType::F16 | DType::BF16) => unsafe {
+                cast_float_round_kernel::launch_unchecked(
+                    runtime.client(),
+                    cube_count,
+                    cube_dim,
+                    BufferArg::from_raw_parts(input.handle().clone(), input.numel()),
+                    BufferArg::from_raw_parts(out.handle().clone(), out.numel()),
+                    target == DType::BF16,
+                );
+            },
             (DType::F32 | DType::F16 | DType::BF16, DType::I32 | DType::I64) => unsafe {
                 cast_f32_to_i32_kernel::launch_unchecked(
                     runtime.client(),
@@ -1681,5 +1779,57 @@ mod tests {
             )
             .unwrap();
         assert_eq!(as_f32.to_f32_vec(&rt).unwrap(), vec![0.0, 0.0, 1.0, 1.0]);
+
+        let precise = CubeTensor::from_f32_slice(&rt, &[1.0001], vec![1]).unwrap();
+        let as_f16 = reg
+            .get("aten._to_copy.default")
+            .unwrap()
+            .execute(
+                &rt,
+                &[&precise],
+                &OpAttrs {
+                    dtype: Some(DType::F16),
+                    ..OpAttrs::default()
+                },
+            )
+            .unwrap();
+        let rounded = reg
+            .get("aten._to_copy.default")
+            .unwrap()
+            .execute(
+                &rt,
+                &[&as_f16],
+                &OpAttrs {
+                    dtype: Some(DType::F32),
+                    ..OpAttrs::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(rounded.to_f32_vec(&rt).unwrap(), vec![1.0]);
+
+        let remainder = reg
+            .get("aten.fmod.Scalar")
+            .unwrap()
+            .execute(
+                &rt,
+                &[&precise],
+                &OpAttrs {
+                    floats: vec![0.5],
+                    ..OpAttrs::default()
+                },
+            )
+            .unwrap();
+        assert!((remainder.to_f32_vec(&rt).unwrap()[0] - 0.0001).abs() < 1e-6);
+
+        let ints = CubeTensor::from_i32_device_slice(&rt, &[0, 1], vec![2], DType::I32).unwrap();
+        let inverted = reg
+            .get("aten.bitwise_not.default")
+            .unwrap()
+            .execute(&rt, &[&ints], &OpAttrs::default())
+            .unwrap();
+        assert_eq!(
+            bytemuck::cast_slice::<u8, i32>(&inverted.to_host_bytes(&rt).unwrap()),
+            &[-1, -2]
+        );
     }
 }

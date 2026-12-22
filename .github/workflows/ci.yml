@@ -84,10 +84,12 @@ jobs:
         with:
           python-version: "3.12"
           enable-cache: false
+      - name: Install Vulkan software driver
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1
       - name: Install Python dependencies & build wheel
         run: |
           uv venv
           uv pip install maturin pytest numpy torch
-          uv run --no-sync maturin develop --uv --release --no-default-features --features cpu
+          uv run --no-sync maturin develop --uv --release
       - name: Run PyTorch E2E, gradcheck, edge-case, and soak tests
         run: uv run --no-sync pytest -v

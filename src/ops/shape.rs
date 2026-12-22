@@ -351,7 +351,14 @@ impl OpKernel for PermuteKernel {
         }
         let mut perm = Vec::with_capacity(rank);
         for &d in &attrs.ints {
-            perm.push(normalize_dim(self.name(), d, rank)?);
+            let axis = normalize_dim(self.name(), d, rank)?;
+            if perm.contains(&axis) {
+                return Err(CubeTorchError::ShapeMismatch {
+                    op: self.name().to_string(),
+                    detail: format!("duplicate dimension {axis} in permute"),
+                });
+            }
+            perm.push(axis);
         }
         // Identity permutation fast-path
         if perm.iter().enumerate().all(|(i, &p)| i == p) {
@@ -432,6 +439,12 @@ impl OpKernel for ExpandKernel {
         let offset = out_rank - in_rank;
         let mut out_shape = Vec::with_capacity(out_rank);
         for (i, &d) in attrs.ints.iter().enumerate() {
+            if d < -1 {
+                return Err(CubeTorchError::ShapeMismatch {
+                    op: self.name().to_string(),
+                    detail: format!("invalid dimension {d} in expand"),
+                });
+            }
             if d == -1 {
                 if i < offset {
                     return Err(CubeTorchError::ShapeMismatch {
@@ -441,7 +454,19 @@ impl OpKernel for ExpandKernel {
                 }
                 out_shape.push(input.shape()[i - offset]);
             } else {
-                out_shape.push(d as usize);
+                let target = d as usize;
+                if i >= offset {
+                    let input_dim = input.shape()[i - offset];
+                    if input_dim != 1 && input_dim != target {
+                        return Err(CubeTorchError::ShapeMismatch {
+                            op: self.name().to_string(),
+                            detail: format!(
+                                "cannot expand aligned dimension {i} from {input_dim} to {target}"
+                            ),
+                        });
+                    }
+                }
+                out_shape.push(target);
             }
         }
         if out_shape == input.shape() {
@@ -607,7 +632,25 @@ impl OpKernel for SliceScatterKernel {
         }
         let base = inputs[0];
         let src = inputs[1];
+        if base.dtype() != src.dtype() || base.shape().len() != src.shape().len() {
+            return Err(CubeTorchError::ShapeMismatch {
+                op: self.name().to_string(),
+                detail: "base and src must share rank and dtype".to_string(),
+            });
+        }
         let axis = normalize_dim(self.name(), attrs.ints[0], base.shape().len())?;
+        if base
+            .shape()
+            .iter()
+            .zip(src.shape())
+            .enumerate()
+            .any(|(i, (&base_dim, &src_dim))| i != axis && base_dim != src_dim)
+        {
+            return Err(CubeTorchError::ShapeMismatch {
+                op: self.name().to_string(),
+                detail: "base and src non-axis dimensions must match".to_string(),
+            });
+        }
         let base_axis = base.shape()[axis];
         let (start, expected_src_axis, step) =
             normalize_slice_bounds(base_axis, attrs.ints[1], attrs.ints[2], attrs.ints[3])?;
@@ -677,7 +720,23 @@ impl OpKernel for CatKernel {
                     detail: "cat inputs must share rank and dtype".to_string(),
                 });
             }
-            out_axis += t.shape()[axis];
+            if t.shape()
+                .iter()
+                .zip(first.shape())
+                .enumerate()
+                .any(|(i, (&dim, &first_dim))| i != axis && dim != first_dim)
+            {
+                return Err(CubeTorchError::ShapeMismatch {
+                    op: self.name().to_string(),
+                    detail: "cat input non-axis dimensions must match".to_string(),
+                });
+            }
+            out_axis = out_axis.checked_add(t.shape()[axis]).ok_or_else(|| {
+                CubeTorchError::ShapeMismatch {
+                    op: self.name().to_string(),
+                    detail: "cat axis size overflow".to_string(),
+                }
+            })?;
         }
 
         let mut out_shape = first.shape().to_vec();
@@ -1005,5 +1064,58 @@ mod tests {
             ex.to_f32_vec(&rt).unwrap(),
             vec![10.0, 20.0, 30.0, 10.0, 20.0, 30.0]
         );
+    }
+
+    #[test]
+    fn permute_rejects_duplicate_and_out_of_range_dimensions() {
+        let rt = CubeClientRuntime::new(BackendKind::Auto).unwrap();
+        let x = CubeTensor::from_f32_slice(&rt, &[1.0, 2.0, 3.0, 4.0], vec![2, 2]).unwrap();
+
+        for dims in [vec![0, 0], vec![0, 2]] {
+            let result = PermuteKernel.execute(
+                &rt,
+                &[&x],
+                &OpAttrs {
+                    ints: dims,
+                    ..OpAttrs::default()
+                },
+            );
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn expand_rejects_invalid_and_incompatible_dimensions() {
+        let rt = CubeClientRuntime::new(BackendKind::Auto).unwrap();
+        let row = CubeTensor::from_f32_slice(&rt, &[1.0, 2.0, 3.0], vec![1, 3]).unwrap();
+
+        for dims in [vec![-2, 3], vec![2, 2], vec![-1, 1, 3]] {
+            let result = ExpandKernel.execute(
+                &rt,
+                &[&row],
+                &OpAttrs {
+                    ints: dims,
+                    ..OpAttrs::default()
+                },
+            );
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn cat_rejects_mismatched_non_axis_dimensions() {
+        let rt = CubeClientRuntime::new(BackendKind::Auto).unwrap();
+        let x = CubeTensor::from_f32_slice(&rt, &[1.0; 6], vec![2, 3]).unwrap();
+        let y = CubeTensor::from_f32_slice(&rt, &[2.0; 8], vec![2, 4]).unwrap();
+
+        let result = CatKernel.execute(
+            &rt,
+            &[&x, &y],
+            &OpAttrs {
+                ints: vec![0],
+                ..OpAttrs::default()
+            },
+        );
+        assert!(result.is_err());
     }
 }

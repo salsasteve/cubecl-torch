@@ -69,6 +69,8 @@ fn to_py_err(err: CubeTorchError) -> PyErr {
 pub struct PyDeviceTensor {
     /// Device-resident `CubeCL` tensor handle and metadata.
     tensor: CubeTensor,
+    /// Runtime that owns the handle.
+    runtime: Arc<dyn ComputeRuntime>,
 }
 
 #[pymethods]
@@ -132,13 +134,16 @@ impl PyCubeEngine {
     ) -> PyResult<PyDeviceTensor> {
         let dtype = DType::parse(dtype_name).map_err(to_py_err)?;
         let owned = bytes.as_bytes().to_vec();
-        let runtime = Arc::clone(&self.runtime);
+        let upload_runtime = Arc::clone(&self.runtime);
         let tensor = py
             .allow_threads(move || {
-                CubeTensor::from_host_bytes(runtime.as_ref(), &owned, shape, dtype)
+                CubeTensor::from_host_bytes(upload_runtime.as_ref(), &owned, shape, dtype)
             })
             .map_err(to_py_err)?;
-        Ok(PyDeviceTensor { tensor })
+        Ok(PyDeviceTensor {
+            tensor,
+            runtime: Arc::clone(&self.runtime),
+        })
     }
 
     /// Validates and compiles a lowered FX graph description into a reusable [`PyCompiledPlan`].
@@ -231,15 +236,23 @@ impl PyCompiledPlan {
 
                 let device_outputs = executor.execute(runtime.as_ref(), &plan, device_inputs)?;
 
-                device_outputs
-                    .into_iter()
-                    .map(|tensor| {
-                        let shape = tensor.shape().to_vec();
-                        let dtype = tensor.dtype().canonical_name();
-                        let bytes = tensor.to_host_bytes(runtime.as_ref())?;
-                        Ok((bytes, shape, dtype))
-                    })
-                    .collect::<crate::error::Result<Vec<_>>>()
+                let handles = device_outputs
+                    .iter()
+                    .map(|tensor| tensor.handle().clone())
+                    .collect();
+                let host_chunks = runtime.download_bytes_batch(handles)?;
+                Ok::<_, CubeTorchError>(
+                    device_outputs
+                        .into_iter()
+                        .zip(host_chunks)
+                        .map(|(tensor, dev_bytes)| {
+                            let shape = tensor.shape().to_vec();
+                            let dtype = tensor.dtype().canonical_name();
+                            let bytes = tensor.host_bytes_from_device(dev_bytes);
+                            (bytes, shape, dtype)
+                        })
+                        .collect::<Vec<_>>(),
+                )
             })
             .map_err(to_py_err)?;
 
@@ -282,6 +295,11 @@ impl PyCompiledPlan {
             .into_iter()
             .map(|item| {
                 if let Ok(dev) = item.extract::<PyRef<'py, PyDeviceTensor>>() {
+                    if !Arc::ptr_eq(&dev.runtime, &self.runtime) {
+                        return Err(PyValueError::new_err(
+                            "DeviceTensor belongs to a different CubeEngine runtime",
+                        ));
+                    }
                     return Ok(PreparedInput::Device(dev.tensor.clone()));
                 }
                 let (bytes, shape, dtype_name): PyTensorInput<'py> = item.extract()?;

@@ -335,10 +335,18 @@ impl CubeTensor {
                 runtime.upload_bytes(bytemuck::cast_slice(&packed))
             }
             DType::I64 => {
-                let packed: Vec<i32> = bytes
+                let packed = bytes
                     .chunks_exact(8)
-                    .map(|chunk| i64::from_ne_bytes(chunk.try_into().unwrap()) as i32)
-                    .collect();
+                    .map(|chunk| {
+                        let value = i64::from_ne_bytes(chunk.try_into().unwrap());
+                        i32::try_from(value).map_err(|_| CubeTorchError::ShapeMismatch {
+                            op: "from_host_bytes".to_string(),
+                            detail: format!(
+                                "int64 value {value} is outside the supported i32 range"
+                            ),
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 runtime.upload_bytes(bytemuck::cast_slice(&packed))
             }
             DType::F16 => {
@@ -421,17 +429,24 @@ impl CubeTensor {
     ///
     /// Propagates runtime readback errors from [`ComputeRuntime::download_bytes`].
     pub fn to_host_bytes(&self, runtime: &dyn ComputeRuntime) -> Result<Vec<u8>> {
-        let expected_host = self.byte_len();
-        if expected_host == 0 {
+        if self.byte_len() == 0 {
             return Ok(Vec::new());
         }
-        let expected_dev = self.device_byte_len();
-        let mut dev_bytes = runtime.download_bytes(self.handle.clone())?;
-        dev_bytes.truncate(expected_dev);
+        let dev_bytes = runtime.download_bytes(self.handle.clone())?;
+        Ok(self.host_bytes_from_device(dev_bytes))
+    }
+
+    /// Converts an already-downloaded device buffer to its canonical host representation.
+    pub(crate) fn host_bytes_from_device(&self, mut dev_bytes: Vec<u8>) -> Vec<u8> {
+        let expected_host = self.byte_len();
+        if expected_host == 0 {
+            return Vec::new();
+        }
+        dev_bytes.truncate(self.device_byte_len());
         match self.dtype {
             DType::Bool => {
                 let words = bytemuck::cast_slice::<u8, u32>(&dev_bytes);
-                Ok(words.iter().map(|&w| u8::from(w != 0)).collect())
+                words.iter().map(|&w| u8::from(w != 0)).collect()
             }
             DType::I64 => {
                 let words = bytemuck::cast_slice::<u8, i32>(&dev_bytes);
@@ -439,7 +454,7 @@ impl CubeTensor {
                 for &w in words {
                     out.extend_from_slice(&i64::from(w).to_ne_bytes());
                 }
-                Ok(out)
+                out
             }
             DType::F16 => {
                 let words = bytemuck::cast_slice::<u8, f32>(&dev_bytes);
@@ -447,7 +462,7 @@ impl CubeTensor {
                 for &w in words {
                     out.extend_from_slice(&half::f16::from_f32(w).to_ne_bytes());
                 }
-                Ok(out)
+                out
             }
             DType::BF16 => {
                 let words = bytemuck::cast_slice::<u8, f32>(&dev_bytes);
@@ -455,9 +470,9 @@ impl CubeTensor {
                 for &w in words {
                     out.extend_from_slice(&half::bf16::from_f32(w).to_ne_bytes());
                 }
-                Ok(out)
+                out
             }
-            _ => Ok(dev_bytes),
+            _ => dev_bytes,
         }
     }
 
@@ -547,6 +562,8 @@ mod tests {
         let i64_bytes: Vec<u8> = i64_in.iter().flat_map(|v| v.to_ne_bytes()).collect();
         let t_i64 = CubeTensor::from_host_bytes(&rt, &i64_bytes, vec![4], DType::I64).unwrap();
         assert_eq!(t_i64.to_host_bytes(&rt).unwrap(), i64_bytes);
+        let too_large = 2_i64.pow(40).to_ne_bytes();
+        assert!(CubeTensor::from_host_bytes(&rt, &too_large, vec![1], DType::I64).is_err());
 
         // Bool round-trip
         let bool_bytes = vec![0u8, 1, 1, 0];

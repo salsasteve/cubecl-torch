@@ -39,7 +39,7 @@ flowchart LR
 ## 2. Memory Model, DTypes & Liveness
 
 - **`CubeTensor` (`src/tensor.rs`):** Owns a reference-counted `cubecl::server::Handle`, logical `shape`, element `strides`, `DType`, and cached `numel`.
-- **Portable 32-Bit Device Storage:** `F32`, `F16`, `BF16`, `I32`, `I64`, and `Bool` are all supported at the PyTorch boundary and stored as 4-byte aligned 32-bit words on device (`f32` for floats, `i32` for integers, `u32` for `bool`), ensuring portable execution across Vulkan/SPIR-V and WebGPU without requiring optional 16-bit or 64-bit shader storage extensions.
+- **Portable 32-Bit Device Storage:** `F32`, `F16`, `BF16`, `I32`, `I64`, and `Bool` are all supported at the PyTorch boundary and stored as 4-byte aligned 32-bit words on device (`f32` for floats, `i32` for integers, `u32` for `bool`), ensuring portable execution across Vulkan/SPIR-V and WebGPU without requiring optional 16-bit or 64-bit shader storage extensions. `I64` inputs must fit in `i32`; larger values and overflowing integer sums raise errors.
 - **Single-Assignment Slot Table (`src/executor.rs`):** Every FX placeholder and operator output receives a unique SSA slot `0..num_slots`.
 - **Eager Intermediate Reclamation:** `GraphPlan::new` precomputes each slot's `last_use` node index (pinning graph outputs to `None`). Immediately after node `i` finishes, dead input slots are dropped (`slots[slot] = None`), returning memory handles to the CubeCL allocator while keeping cached `DeviceTensor` handles alive.
 - **Zero-Element Safety:** `CubeClientRuntime::alloc_empty` clamps 0-byte allocations to 4 bytes for Vulkan/WGPU compliance while `CubeTensor` tracks exact `numel == 0` and short-circuits launches and readbacks.
@@ -79,7 +79,7 @@ All supported ATen operators are registered in `OpRegistry::with_default_ops()` 
 | **Comparisons, Logic & Casts** | `eq`/`ne`/`lt`/`le`/`gt`/`ge` (`.Scalar` & `.Tensor`), `logical_not`, `bitwise_not`, `logical_and`, `where.self`, `_to_copy` | Full `F32`, `F16`, `BF16`, `I32`, `I64`, `Bool` support |
 | **Shape, Slicing & Layout** | `view`, `unsqueeze`, `squeeze.dims`, `permute`, `expand`, `slice.Tensor`, `slice_scatter`, `cat`, `constant_pad_nd`, `flip` | Zero-copy metadata views for `view`/`unsqueeze`/`squeeze`; `select`/`select_scatter`/`split_with_sizes` lowered in `compiler.py` |
 | **Reductions & Norm** | `sum.dim_IntList`, `mean.dim`, `amax`, `any.dim`, `cumsum`, `rms_norm` | 5-op `F.rms_norm` peephole-fused into single shared-memory kernel |
-| **Creation & Indexing** | `full`, `full_like`, `scalar_tensor`, `arange.start_step`, `embedding`, `gather`, `scatter.value`, `index_select`, `index.Tensor`, `index_put` | Deterministic, race-free `index_put` accumulation for `embedding_dense_backward` |
+| **Creation & Indexing** | `full`, `full_like`, `scalar_tensor`, `arange.start_step`, `embedding`, `gather`, `scatter.value`, `index_select`, `index.Tensor`, `index_put` | Deterministic row accumulation for `embedding_dense_backward`; two-index accumulation is rejected |
 
 Pure view/metadata passthrough ops (`aten.detach.default`, `aten.alias.default`, `aten.clone.default`, `aten.lift_fresh_copy.default`) are zero-cost slot aliases in `python/torch_cubecl/compiler.py`.
 
@@ -88,4 +88,4 @@ Pure view/metadata passthrough ops (`aten.detach.default`, `aten.alias.default`,
 ## 5. Profiling & Diagnostics
 
 - Set `CUBECL_TORCH_PROFILE=1` to print per-operator GPU-synchronized timings from `DefaultGraphExecutor::execute`.
-- Set `CUBECL_TORCH_CMMA_FORCE=1` to force CMMA Tensor Core dispatch for all matrix sizes/dtypes on CMMA-capable hardware.
+- Set `CUBECL_TORCH_CMMA_FORCE=1` to force CMMA Tensor Core dispatch for non-BF16 matrix sizes/dtypes on CMMA-capable hardware.

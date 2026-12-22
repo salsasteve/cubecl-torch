@@ -40,17 +40,17 @@ fn supports_cmma_f16_f32(client: &Client) -> bool {
 /// Returns `true` when CMMA Tensor Cores should be dispatched for `(m, n, k)` and `out_dtype`.
 ///
 /// Uses hardware `16 x 16 x 16` `f16 x f16 -> f32` cooperative-matrix kernels automatically
-/// for compute-bound `F16`/`BF16` GEMMs (`m >= 128 && n >= 128 && k >= 128`, such as prefill
-/// and training), while keeping high-occupancy `16 x 16` tiled kernels for skinny-M decoding.
-/// Set `CUBECL_TORCH_CMMA_FORCE=1` to force CMMA for all sizes/dtypes.
+/// for compute-bound `F16` GEMMs (`m >= 128 && n >= 128 && k >= 128`, such as prefill and
+/// training), while keeping high-occupancy `16 x 16` tiled kernels for skinny-M decoding.
+/// Set `CUBECL_TORCH_CMMA_FORCE=1` to force CMMA for non-BF16 sizes/dtypes.
 fn should_use_cmma(client: &Client, out_dtype: DType, m: usize, n: usize, k: usize) -> bool {
-    if !supports_cmma_f16_f32(client) {
+    if out_dtype == DType::BF16 || !supports_cmma_f16_f32(client) {
         return false;
     }
     if std::env::var_os("CUBECL_TORCH_CMMA_FORCE").is_some() {
         return true;
     }
-    matches!(out_dtype, DType::F16 | DType::BF16) && m >= 128 && n >= 128 && k >= 128
+    out_dtype == DType::F16 && m >= 128 && n >= 128 && k >= 128
 }
 
 /// Returns a 1-D plane-sized `(CubeCount, CubeDim)` covering `16 x 16` CMMA output tiles.
@@ -1017,12 +1017,15 @@ mod tests {
     }
 
     #[test]
-    fn cmma_bf16_mm_nt_matches_cpu_reference() {
+    fn bf16_mm_nt_uses_f32_path_beyond_f16_range() {
         let rt = CubeClientRuntime::new(BackendKind::Auto).unwrap();
         let reg = OpRegistry::with_default_ops();
-        // 128 x 128 x 128 triggers 4-plane 32x32 CMMA when hardware supports it
         let (m, n, k) = (128, 128, 128);
-        let a_f32: Vec<f32> = (0..m * k).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect();
+        if supports_cmma_f16_f32(rt.client()) {
+            assert!(!should_use_cmma(rt.client(), DType::BF16, m, n, k));
+        }
+        let mut a_f32: Vec<f32> = (0..m * k).map(|i| ((i % 7) as f32 - 3.0) * 0.1).collect();
+        a_f32[0] = 70_000.0;
         let b_f32: Vec<f32> = (0..n * k).map(|i| ((i % 5) as f32 - 2.0) * 0.1).collect();
         let a_bytes: Vec<u8> = a_f32
             .iter()
@@ -1043,7 +1046,14 @@ mod tests {
         assert_eq!(out.dtype(), DType::BF16);
         let out_bytes = out.to_host_bytes(&rt).unwrap();
         let got_00 = half::bf16::from_ne_bytes(out_bytes[0..2].try_into().unwrap()).to_f32();
-        let ref_00: f32 = (0..k).map(|p| a_f32[p] * b_f32[p]).sum();
-        assert!((got_00 - ref_00).abs() < 0.05, "got={got_00}, ref={ref_00}");
+        let ref_00: f32 = (0..k)
+            .map(|p| {
+                half::bf16::from_f32(a_f32[p]).to_f32() * half::bf16::from_f32(b_f32[p]).to_f32()
+            })
+            .sum();
+        assert!(
+            (got_00 - ref_00).abs() < ref_00.abs() * 0.01 + 0.05,
+            "got={got_00}, ref={ref_00}"
+        );
     }
 }

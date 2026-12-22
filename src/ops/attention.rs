@@ -77,7 +77,7 @@ fn sdpa_flash_128_kernel(
         0.0f32
     };
 
-    let mut m_i = f32::new(-1.0e30);
+    let mut m_i = f32::new(f64::NEG_INFINITY);
     let mut l_i = f32::new(0.0);
     let mut acc = f32::new(0.0);
 
@@ -144,7 +144,7 @@ fn sdpa_lse_128_kernel(
         0.0f32
     };
 
-    let mut m_i = f32::new(-1.0e30);
+    let mut m_i = f32::new(f64::NEG_INFINITY);
     let mut l_i = f32::new(0.0);
 
     let k_end = if is_causal != 0u32 {
@@ -405,10 +405,38 @@ fn validate_sdpa_4d(op: &str, tensors: &[&CubeTensor]) -> Result<(usize, usize, 
 
 /// Resolves the attention scaling factor from `attrs.floats[0]` or defaults to `1 / sqrt(d)`.
 fn resolve_sdpa_scale(attrs: &OpAttrs, d: usize) -> f32 {
-    match attrs.floats.first().copied() {
-        Some(s) if s > 0.0 => s as f32,
-        _ => (1.0 / (d as f64).sqrt()) as f32,
+    attrs
+        .floats
+        .first()
+        .map_or((1.0 / (d as f64).sqrt()) as f32, |&s| s as f32)
+}
+
+/// Validates F32 backward auxiliary tensors with exact `[B, H, T]` shapes.
+fn validate_sdpa_3d_f32(
+    op: &str,
+    tensors: &[&CubeTensor],
+    expected_shape: &[usize; 3],
+) -> Result<()> {
+    for tensor in tensors {
+        if tensor.dtype() != DType::F32 {
+            return Err(CubeTorchError::UnsupportedDType {
+                dtype: format!(
+                    "{} (backward LSE/d_vec must be float32)",
+                    tensor.dtype().canonical_name()
+                ),
+            });
+        }
+        if tensor.shape() != expected_shape {
+            return Err(CubeTorchError::ShapeMismatch {
+                op: op.to_string(),
+                detail: format!(
+                    "expected backward LSE/d_vec shape {expected_shape:?}, got {:?}",
+                    tensor.shape()
+                ),
+            });
+        }
     }
+    Ok(())
 }
 
 /// [`OpKernel`] implementing fused `FlashAttention` `aten.sdpa_causal.default` on `[B, H, T, D]`.
@@ -518,6 +546,7 @@ impl OpKernel for SdpaBwdDqKernel {
         let (q, k, v, dout, lse, d_vec) = (
             inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5],
         );
+        validate_sdpa_3d_f32(self.name(), &[lse, d_vec], &[b, h, t])?;
         let out = CubeTensor::empty(runtime, q.shape().to_vec(), q.dtype())?;
         if out.numel() == 0 {
             return Ok(out);
@@ -567,6 +596,7 @@ impl OpKernel for SdpaBwdDkKernel {
         let (q, k, v, dout, lse, d_vec) = (
             inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5],
         );
+        validate_sdpa_3d_f32(self.name(), &[lse, d_vec], &[b, h, t])?;
         let out = CubeTensor::empty(runtime, k.shape().to_vec(), k.dtype())?;
         if out.numel() == 0 {
             return Ok(out);
@@ -614,6 +644,7 @@ impl OpKernel for SdpaBwdDvKernel {
         validate_f32_contiguous(self.name(), inputs)?;
         let (b, h, t, d) = validate_sdpa_4d(self.name(), &inputs[..3])?;
         let (q, k, dout, lse) = (inputs[0], inputs[1], inputs[2], inputs[3]);
+        validate_sdpa_3d_f32(self.name(), &[lse], &[b, h, t])?;
         let out = CubeTensor::empty(runtime, k.shape().to_vec(), k.dtype())?;
         if out.numel() == 0 {
             return Ok(out);
@@ -654,6 +685,59 @@ pub(crate) fn register_attention_ops(registry: &mut OpRegistry) {
 mod tests {
     use super::*;
     use crate::runtime::{BackendKind, CubeClientRuntime};
+
+    #[test]
+    fn sdpa_scale_honors_supplied_values_and_defaults_only_when_empty() {
+        for scale in [0.0, -0.25, 2.0] {
+            let attrs = OpAttrs {
+                floats: vec![scale],
+                ..OpAttrs::default()
+            };
+            assert_eq!(resolve_sdpa_scale(&attrs, 4), scale as f32);
+        }
+        assert_eq!(resolve_sdpa_scale(&OpAttrs::default(), 4), 0.5);
+    }
+
+    #[test]
+    fn sdpa_backward_aux_validation_requires_exact_f32_bht() {
+        let rt = CubeClientRuntime::new(BackendKind::Auto).unwrap();
+        let valid = CubeTensor::from_f32_slice(&rt, &[0.0], vec![1, 1, 1]).unwrap();
+        let bf16 = CubeTensor::from_host_bytes(&rt, &[0, 0], vec![1, 1, 1], DType::BF16).unwrap();
+        let wrong_shape = CubeTensor::from_f32_slice(&rt, &[0.0, 0.0], vec![1, 1, 2]).unwrap();
+
+        assert!(validate_sdpa_3d_f32("test", &[&valid, &valid], &[1, 1, 1]).is_ok());
+        for invalid in [&bf16, &wrong_shape] {
+            assert!(validate_sdpa_3d_f32("test", &[invalid, &valid], &[1, 1, 1]).is_err());
+            assert!(validate_sdpa_3d_f32("test", &[&valid, invalid], &[1, 1, 1]).is_err());
+        }
+    }
+
+    #[test]
+    fn sdpa_handles_scores_below_negative_1e30() {
+        let rt = CubeClientRuntime::new(BackendKind::Auto).unwrap();
+        let reg = OpRegistry::with_default_ops();
+        let q =
+            CubeTensor::from_f32_slice(&rt, &[3.0e16, 2.0e16, 1.0e16], vec![1, 1, 3, 1]).unwrap();
+        let k = CubeTensor::from_f32_slice(&rt, &[-3.0e16, -2.0e16, -1.0e16], vec![1, 1, 3, 1])
+            .unwrap();
+        let v = CubeTensor::from_f32_slice(&rt, &[10.0, 20.0, 30.0], vec![1, 1, 3, 1]).unwrap();
+
+        let out = reg
+            .get("aten.sdpa_causal.default")
+            .unwrap()
+            .execute(&rt, &[&q, &k, &v], &OpAttrs::default())
+            .unwrap();
+        assert_eq!(out.to_f32_vec(&rt).unwrap(), vec![30.0; 3]);
+
+        let lse = reg
+            .get("aten.sdpa_lse.default")
+            .unwrap()
+            .execute(&rt, &[&q, &k], &OpAttrs::default())
+            .unwrap()
+            .to_f32_vec(&rt)
+            .unwrap();
+        assert!(lse[0].is_finite() && lse[0] < -1.0e30);
+    }
 
     #[test]
     fn sdpa_causal_and_non_causal_match_expected() {
