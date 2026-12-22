@@ -1,0 +1,756 @@
+"""AOTAutograd compiler hook and FX graph lowering for the CubeCL PyTorch backend.
+
+This module exists to lower PyTorch FX graphs produced by TorchDynamo and AOTAutograd
+into flat SSA execution plans executed by the Rust `cubecl-torch` extension.
+"""
+
+from __future__ import annotations
+
+import operator
+import weakref
+from typing import Any, Callable, Sequence
+
+import numpy as np
+import torch
+import torch.fx as fx
+from functorch.compile import make_boxed_func
+from torch._decomp import core_aten_decompositions, get_decompositions
+from torch._dynamo.backends.common import aot_autograd
+from torch.nn.attention import SDPBackend, sdpa_kernel
+
+from torch_cubecl import _cubecl_torch
+
+# Canonical mapping between PyTorch dtypes and canonical dtype names used at the CPU<->GPU boundary.
+_TORCH_TO_CANONICAL_DTYPE: dict[torch.dtype, str] = {
+    torch.float32: "float32",
+    torch.float16: "float16",
+    torch.bfloat16: "bfloat16",
+    torch.int32: "int32",
+    torch.int64: "int64",
+    torch.bool: "bool",
+}
+
+_CANONICAL_TO_TORCH_DTYPE: dict[str, torch.dtype] = {
+    name: dtype for dtype, name in _TORCH_TO_CANONICAL_DTYPE.items()
+}
+
+# Normalization table for non-ATen Python/torch callables that may appear in FX graphs.
+_FALLBACK_TARGET_MAP: dict[Any, str] = {
+    operator.add: "aten.add.Tensor",
+    operator.sub: "aten.sub.Tensor",
+    operator.mul: "aten.mul.Tensor",
+    operator.truediv: "aten.div.Tensor",
+    operator.neg: "aten.neg.default",
+    torch.add: "aten.add.Tensor",
+    torch.sub: "aten.sub.Tensor",
+    torch.mul: "aten.mul.Tensor",
+    torch.div: "aten.div.Tensor",
+    torch.neg: "aten.neg.default",
+    torch.relu: "aten.relu.default",
+    torch.nn.functional.relu: "aten.relu.default",
+    torch.mm: "aten.mm.default",
+    torch.bmm: "aten.bmm.default",
+    torch.addmm: "aten.addmm.default",
+    torch.t: "aten.t.default",
+}
+
+# Pure metadata/view-passthrough ATen ops emitted by AOTAutograd that alias their input slot.
+_PASSTHROUGH_OPS: frozenset[str] = frozenset(
+    {
+        "aten.detach.default",
+        "aten.alias.default",
+        "aten.clone.default",
+        "aten.lift_fresh_copy.default",
+    }
+)
+
+# Upper clamp for open-ended Python slice bounds (e.g. sys.maxsize -> 2^63-1).
+_MAX_SLICE_BOUND: int = 2_000_000_000
+
+# Type alias for lowered Rust OpAttrs: (ints, floats, flag, optional_dtype_name).
+OpAttrsTuple = tuple[list[int], list[float], bool, str | None]
+
+
+def _empty_attrs() -> OpAttrsTuple:
+    return ([], [], False, None)
+
+
+def _dtype_to_name(dtype: torch.dtype | None) -> str | None:
+    if dtype is None:
+        return None
+    name = _TORCH_TO_CANONICAL_DTYPE.get(dtype)
+    if name is None:
+        raise NotImplementedError(f"Unsupported PyTorch dtype attribute: {dtype!r}")
+    return name
+
+
+def _build_decompositions(*, fuse_sdpa: bool = False) -> dict[Any, Callable[..., Any]]:
+    """Builds the AOTAutograd decomposition table lowering high-level ATen ops to primitives."""
+    decomps: dict[Any, Callable[..., Any]] = dict(core_aten_decompositions())
+    if fuse_sdpa:
+        decomps.pop(torch.ops.aten._scaled_dot_product_flash_attention_for_cpu.default, None)
+    extra_ops = [
+        torch.ops.aten._softmax.default,
+        torch.ops.aten._log_softmax.default,
+        torch.ops.aten._softmax_backward_data.default,
+        torch.ops.aten._log_softmax_backward_data.default,
+        torch.ops.aten.nll_loss_forward.default,
+        torch.ops.aten.nll_loss_backward.default,
+        torch.ops.aten.embedding_dense_backward.default,
+        torch.ops.aten.native_layer_norm.default,
+        torch.ops.aten.native_layer_norm_backward.default,
+        torch.ops.aten.gelu.default,
+        torch.ops.aten.gelu_backward.default,
+        torch.ops.aten.silu.default,
+        torch.ops.aten.silu_backward.default,
+        torch.ops.aten.sigmoid_backward.default,
+        torch.ops.aten.tanh_backward.default,
+    ]
+    decomps.update(get_decompositions(extra_ops))
+    return decomps
+
+
+def canonicalize_target(target: Any) -> str:
+    """Normalizes an FX `call_function` target into a canonical ATen operator string."""
+    if isinstance(target, torch._ops.OpOverload):
+        schema_name = target._schema.name.replace("::", ".")
+        name = f"{schema_name}.{target._overloadname}"
+        # Normalize single-dim squeeze variants onto `aten.squeeze.dims`.
+        if name in ("aten.squeeze.dim", "aten.squeeze.default"):
+            return "aten.squeeze.dims"
+        if name == "aten.reshape.default":
+            return "aten.view.default"
+        return name
+    if target in _FALLBACK_TARGET_MAP:
+        return _FALLBACK_TARGET_MAP[target]
+    raise NotImplementedError(f"Unsupported FX target: {target!r}")
+
+
+def _clamp_slice_int(value: Any, default: int) -> int:
+    if value is None:
+        return default
+    v = int(value)
+    if v > _MAX_SLICE_BOUND:
+        return _MAX_SLICE_BOUND
+    if v < -_MAX_SLICE_BOUND:
+        return -_MAX_SLICE_BOUND
+    return v
+
+
+def _lower_op_args(op_name: str, node: fx.Node) -> tuple[list[fx.Node], OpAttrsTuple]:
+    """Extracts ordered tensor inputs and static `OpAttrsTuple` for an FX `call_function` node."""
+    args = node.args
+    kwargs = node.kwargs
+
+    # --- Binary/ternary ops with optional scalar multipliers ---
+    if op_name in ("aten.add.Tensor", "aten.sub.Tensor"):
+        alpha = kwargs.get("alpha", 1)
+        if alpha != 1:
+            raise NotImplementedError(
+                f"Operator '{op_name}' only supports alpha=1, got alpha={alpha!r}"
+            )
+        return ([args[0], args[1]], _empty_attrs())
+
+    if op_name == "aten.addmm.default":
+        beta = kwargs.get("beta", 1)
+        alpha = kwargs.get("alpha", 1)
+        if beta != 1 or alpha != 1:
+            raise NotImplementedError(
+                f"Operator '{op_name}' only supports beta=1 and alpha=1, "
+                f"got beta={beta!r}, alpha={alpha!r}"
+            )
+        return ([args[0], args[1], args[2]], _empty_attrs())
+
+    if op_name == "aten.threshold_backward.default":
+        if len(args) >= 3 and args[2] != 0:
+            raise NotImplementedError(
+                f"Operator '{op_name}' only supports threshold=0, got {args[2]!r}"
+            )
+        return ([args[0], args[1]], _empty_attrs())
+
+    # --- Scalar binary & comparison ops ---
+    if op_name in (
+        "aten.add.Scalar",
+        "aten.sub.Scalar",
+        "aten.mul.Scalar",
+        "aten.div.Scalar",
+        "aten.pow.Tensor_Scalar",
+        "aten.bitwise_and.Scalar",
+        "aten.fmod.Scalar",
+        "aten.eq.Scalar",
+        "aten.ne.Scalar",
+        "aten.lt.Scalar",
+        "aten.le.Scalar",
+        "aten.gt.Scalar",
+        "aten.ge.Scalar",
+    ):
+        scalar = args[1]
+        int_list = [int(scalar)] if isinstance(scalar, (int, bool)) else []
+        return ([args[0]], (int_list, [float(scalar)], False, None))
+
+    if op_name == "aten.clamp.default":
+        min_v = args[1] if len(args) > 1 else kwargs.get("min", None)
+        max_v = args[2] if len(args) > 2 else kwargs.get("max", None)
+        ints = [int(min_v is not None), int(max_v is not None)]
+        floats = [
+            float(min_v) if min_v is not None else 0.0,
+            float(max_v) if max_v is not None else 0.0,
+        ]
+        return ([args[0]], (ints, floats, False, None))
+
+    if op_name == "aten._to_copy.default":
+        dtype_name = _dtype_to_name(kwargs.get("dtype", None))
+        return ([args[0]], ([], [], False, dtype_name))
+
+    # --- Tensor creation ops ---
+    if op_name == "aten.full.default":
+        shape = [int(d) for d in args[0]]
+        fill_value = float(args[1])
+        dtype_name = _dtype_to_name(kwargs.get("dtype", None))
+        return ([], (shape, [fill_value], False, dtype_name))
+
+    if op_name == "aten.full_like.default":
+        fill_value = float(args[1])
+        dtype_name = _dtype_to_name(kwargs.get("dtype", None))
+        return ([args[0]], ([], [fill_value], False, dtype_name))
+
+    if op_name == "aten.scalar_tensor.default":
+        val = float(args[0])
+        dtype_name = _dtype_to_name(kwargs.get("dtype", None))
+        return ([], ([], [val], False, dtype_name))
+
+    if op_name == "aten.arange.start_step":
+        start = float(args[0])
+        end = float(args[1])
+        step = float(args[2]) if len(args) > 2 else 1.0
+        dtype_name = _dtype_to_name(kwargs.get("dtype", torch.int64))
+        return ([], ([], [start, end, step], False, dtype_name))
+
+    # --- Shape / view / slicing / concat / pad ops ---
+    if op_name in ("aten.view.default", "aten.permute.default", "aten.expand.default", "aten.flip.default"):
+        dims = [int(d) for d in args[1]]
+        return ([args[0]], (dims, [], False, None))
+
+    if op_name == "aten.unsqueeze.default":
+        return ([args[0]], ([int(args[1])], [], False, None))
+
+    if op_name == "aten.squeeze.dims":
+        if len(args) == 1:
+            dims: list[int] = []
+        elif isinstance(args[1], (list, tuple)):
+            dims = [int(d) for d in args[1]]
+        else:
+            dims = [int(args[1])]
+        return ([args[0]], (dims, [], False, None))
+
+    if op_name == "aten.slice.Tensor":
+        dim = int(args[1]) if len(args) > 1 else 0
+        start = _clamp_slice_int(args[2] if len(args) > 2 else 0, 0)
+        end = _clamp_slice_int(args[3] if len(args) > 3 else None, _MAX_SLICE_BOUND)
+        step = int(args[4]) if len(args) > 4 else 1
+        return ([args[0]], ([dim, start, end, step], [], False, None))
+
+    if op_name == "aten.slice_scatter.default":
+        dim = int(args[2]) if len(args) > 2 else 0
+        start = _clamp_slice_int(args[3] if len(args) > 3 else 0, 0)
+        end = _clamp_slice_int(args[4] if len(args) > 4 else None, _MAX_SLICE_BOUND)
+        step = int(args[5]) if len(args) > 5 else 1
+        return ([args[0], args[1]], ([dim, start, end, step], [], False, None))
+
+    if op_name == "aten.cat.default":
+        tensors = list(args[0])
+        dim = int(args[1]) if len(args) > 1 else 0
+        return (tensors, ([dim], [], False, None))
+
+    if op_name == "aten.constant_pad_nd.default":
+        pad = [int(p) for p in args[1]]
+        val = float(args[2]) if len(args) > 2 else 0.0
+        return ([args[0]], (pad, [val], False, None))
+
+    # --- Reduction ops ---
+    if op_name in ("aten.sum.dim_IntList", "aten.mean.dim", "aten.amax.default"):
+        raw_dims = args[1] if len(args) > 1 else None
+        if raw_dims is None:
+            dims = []
+        elif isinstance(raw_dims, (list, tuple)):
+            dims = [int(d) for d in raw_dims]
+        else:
+            dims = [int(raw_dims)]
+        keepdim = bool(args[2]) if len(args) > 2 else bool(kwargs.get("keepdim", False))
+        return ([args[0]], (dims, [], keepdim, None))
+
+    if op_name in ("aten.any.dim", "aten.cumsum.default"):
+        dim = int(args[1]) if len(args) > 1 else 0
+        keepdim = bool(args[2]) if len(args) > 2 else bool(kwargs.get("keepdim", False))
+        return ([args[0]], ([dim], [], keepdim, None))
+
+    # --- Indexing / embedding / gather / scatter ops ---
+    if op_name == "aten.embedding.default":
+        return ([args[0], args[1]], _empty_attrs())
+
+    if op_name == "aten.gather.default":
+        dim = int(args[1])
+        return ([args[0], args[2]], ([dim], [], False, None))
+
+    if op_name == "aten.scatter.value":
+        dim = int(args[1])
+        val = float(args[3])
+        return ([args[0], args[2]], ([dim], [val], False, None))
+
+    if op_name == "aten.index_select.default":
+        dim = int(args[1])
+        return ([args[0], args[2]], ([dim], [], False, None))
+
+    if op_name == "aten.index.Tensor":
+        indices_list = [idx for idx in args[1] if idx is not None]
+        if not indices_list or len(indices_list) > 2:
+            raise NotImplementedError(
+                f"Operator '{op_name}' supports 1 or 2 index tensors, got {args[1]!r}"
+            )
+        return ([args[0], *indices_list], _empty_attrs())
+
+    if op_name == "aten.index_put.default":
+        indices_list = [idx for idx in args[1] if idx is not None]
+        if not isinstance(args[1], (list, tuple)) or not (1 <= len(indices_list) <= 2):
+            raise NotImplementedError(
+                f"Operator '{op_name}' currently supports 1 or 2 index tensors, got {args[1]!r}"
+            )
+        accumulate = bool(args[3]) if len(args) > 3 else bool(kwargs.get("accumulate", False))
+        return ([args[0], *indices_list, args[2]], ([], [], accumulate, None))
+
+    # --- Default: pure tensor-only arguments ---
+    tensor_args: list[fx.Node] = []
+    for arg in args:
+        if isinstance(arg, fx.Node):
+            tensor_args.append(arg)
+        else:
+            raise NotImplementedError(
+                f"Operator '{op_name}' received non-tensor argument {arg!r}; "
+                "no attribute lowering is registered for this operator"
+            )
+    return (tensor_args, _empty_attrs())
+
+
+def _tensor_to_payload(tensor: torch.Tensor) -> tuple[bytes, list[int], str]:
+    """Serializes a PyTorch tensor into a contiguous host `(bytes, shape, dtype)` tuple."""
+    dtype_name = _TORCH_TO_CANONICAL_DTYPE.get(tensor.dtype)
+    if dtype_name is None:
+        raise NotImplementedError(f"Unsupported PyTorch dtype: {tensor.dtype}")
+
+    cpu_contig = tensor.detach().contiguous().cpu()
+    if tensor.dtype == torch.bfloat16:
+        raw_bytes = cpu_contig.view(torch.uint16).numpy().tobytes()
+    else:
+        raw_bytes = cpu_contig.numpy().tobytes()
+    return (raw_bytes, list(cpu_contig.shape), dtype_name)
+
+
+def _payload_to_tensor(raw_bytes: bytes, shape: Sequence[int], dtype_name: str) -> torch.Tensor:
+    """Reconstructs a contiguous CPU PyTorch tensor from a Rust output payload."""
+    torch_dtype = _CANONICAL_TO_TORCH_DTYPE.get(dtype_name)
+    if torch_dtype is None:
+        raise NotImplementedError(f"Unsupported output dtype returned by Rust: {dtype_name!r}")
+
+    if len(raw_bytes) == 0:
+        return torch.empty(tuple(shape), dtype=torch_dtype)
+
+    if torch_dtype == torch.bfloat16:
+        arr = np.frombuffer(bytearray(raw_bytes), dtype=np.uint16).copy()
+        return torch.from_numpy(arr).view(torch.bfloat16).reshape(tuple(shape))
+
+    if torch_dtype == torch.bool:
+        arr = np.frombuffer(bytearray(raw_bytes), dtype=np.bool_).copy()
+        return torch.from_numpy(arr).reshape(tuple(shape))
+
+    return torch.frombuffer(bytearray(raw_bytes), dtype=torch_dtype).reshape(tuple(shape))
+
+
+def _find_rms_norm_fusions(
+    gm: fx.GraphModule,
+) -> tuple[dict[fx.Node, tuple[fx.Node, float]], set[fx.Node]]:
+    """Detects 5-op `F.rms_norm` chains (`mul(x, rsqrt(add(mean(pow(x, 2)), eps)))`)."""
+    fused_map: dict[fx.Node, tuple[fx.Node, float]] = {}
+    skip_nodes: set[fx.Node] = set()
+    for n in gm.graph.nodes:
+        if n.op != "call_function":
+            continue
+        try:
+            if canonicalize_target(n.target) != "aten.mul.Tensor" or len(n.args) != 2:
+                continue
+        except NotImplementedError:
+            continue
+        a0, a1 = n.args
+        if not (isinstance(a0, fx.Node) and isinstance(a1, fx.Node)):
+            continue
+        x_node, rsqrt_node = (a0, a1)
+        if rsqrt_node.op != "call_function" or getattr(rsqrt_node.target, "_schema", None) is None:
+            x_node, rsqrt_node = (a1, a0)
+        try:
+            if canonicalize_target(rsqrt_node.target) != "aten.rsqrt.default":
+                continue
+            add_node = rsqrt_node.args[0]
+            if not isinstance(add_node, fx.Node) or canonicalize_target(add_node.target) != "aten.add.Scalar":
+                continue
+            mean_node, eps_val = add_node.args[0], float(add_node.args[1])
+            if not isinstance(mean_node, fx.Node) or canonicalize_target(mean_node.target) != "aten.mean.dim":
+                continue
+            pow_node = mean_node.args[0]
+            if not isinstance(pow_node, fx.Node) or canonicalize_target(pow_node.target) != "aten.pow.Tensor_Scalar":
+                continue
+            if pow_node.args[0] is not x_node or float(pow_node.args[1]) != 2.0:
+                continue
+            if (
+                len(pow_node.users) == 1
+                and len(mean_node.users) == 1
+                and len(add_node.users) == 1
+                and len(rsqrt_node.users) == 1
+            ):
+                fused_map[n] = (x_node, eps_val)
+                skip_nodes.update((pow_node, mean_node, add_node, rsqrt_node))
+        except (NotImplementedError, IndexError, TypeError, ValueError):
+            continue
+    return fused_map, skip_nodes
+
+
+def _is_single_use_mm_rhs_transpose(op_name: str, node: fx.Node) -> bool:
+    """Returns True if `node` is a 2-D transpose whose sole consumer is `aten.mm.default` RHS."""
+    if not (
+        op_name == "aten.t.default"
+        or (op_name == "aten.permute.default" and list(node.args[1]) == [1, 0])
+    ):
+        return False
+    if len(node.users) != 1:
+        return False
+    only_user = next(iter(node.users))
+    return (
+        only_user.op == "call_function"
+        and canonicalize_target(only_user.target) == "aten.mm.default"
+        and len(only_user.args) == 2
+        and only_user.args[1] is node
+    )
+
+
+class CubeCLCompiler:
+    """Compiles PyTorch FX `GraphModule`s into executable Rust `CompiledPlan` callables.
+
+    Maintains a single lazily initialized Rust `CubeEngine` per backend name so compiled
+    subgraphs share the same CubeCL device client and compiled shader cache.
+    """
+
+    def __init__(self, backend: str = "auto") -> None:
+        self._backend = backend
+        self._engine: _cubecl_torch.CubeEngine | None = None
+        self._supported_ops: frozenset[str] = frozenset(_cubecl_torch.supported_ops())
+        # Version-checked GPU cache for persistent tensors (weights & buffers):
+        # maps (data_ptr, shape, dtype) -> (weakref_to_tensor, tensor_version, DeviceTensor).
+        self._device_cache: dict[
+            tuple[int, tuple[int, ...], torch.dtype],
+            tuple[weakref.ref[torch.Tensor], int, _cubecl_torch.DeviceTensor],
+        ] = {}
+
+    def _prepare_runtime_input(self, tensor: torch.Tensor) -> Any:
+        """Returns a cached GPU `DeviceTensor` for large static tensors, or a raw host payload."""
+        # Cache tensors >= 256 elements (covers weights, biases, embeddings, RoPE buffers)
+        # while keeping tiny dynamic tensors fast without cache churn.
+        if tensor.numel() >= 256:
+            key = (tensor.data_ptr(), tuple(tensor.shape), tensor.dtype)
+            entry = self._device_cache.get(key)
+            if entry is not None:
+                ref, version, dev_tensor = entry
+                if ref() is tensor and version == tensor._version:
+                    return dev_tensor
+            # Evict stale/dead entries if cache grows large.
+            if len(self._device_cache) >= 512:
+                self._device_cache = {
+                    k: v for k, v in self._device_cache.items() if v[0]() is not None
+                }
+            raw_bytes, shape, dtype_name = _tensor_to_payload(tensor)
+            dev_tensor = self.engine.upload_tensor(raw_bytes, shape, dtype_name)
+            try:
+                ref = weakref.ref(tensor)
+                self._device_cache[key] = (ref, tensor._version, dev_tensor)
+            except TypeError:
+                pass
+            return dev_tensor
+        return _tensor_to_payload(tensor)
+
+    @property
+    def engine(self) -> _cubecl_torch.CubeEngine:
+        """Returns the lazily initialized Rust `CubeEngine` instance."""
+        if self._engine is None:
+            self._engine = _cubecl_torch.CubeEngine(self._backend)
+        return self._engine
+
+    def compile_fx(
+        self,
+        gm: fx.GraphModule,
+        example_inputs: list[torch.Tensor],
+    ) -> Callable[..., Any]:
+        """Lowers an ATen FX `GraphModule` into a Rust `CompiledPlan` callable."""
+        del example_inputs
+
+        rms_fused_map, rms_skip_nodes = _find_rms_norm_fusions(gm)
+
+        node_to_slot: dict[fx.Node, int] = {}
+        tuple_node_to_slots: dict[fx.Node, list[int]] = {}
+        # Track single-use 2-D transposes (`permute(w, [1, 0])` or `t(w)`) so `mm(x, w.T)`
+        # fuses directly into `aten.mm_nt.default(x, w)` without materializing `w.T`.
+        deferred_transpose_src: dict[fx.Node, fx.Node] = {}
+        next_slot = 0
+        num_inputs = 0
+        lowered_nodes: list[tuple[str, list[int], int, OpAttrsTuple]] = []
+        output_slots: list[int] = []
+        output_layout: list[int | None] = []
+        returns_single = False
+
+        for node in gm.graph.nodes:
+            if node in rms_skip_nodes:
+                continue
+            if node.op == "placeholder":
+                node_to_slot[node] = next_slot
+                next_slot += 1
+                num_inputs += 1
+            elif node.op == "call_function":
+                if node in rms_fused_map:
+                    x_node, eps_val = rms_fused_map[node]
+                    out_slot = next_slot
+                    next_slot += 1
+                    node_to_slot[node] = out_slot
+                    lowered_nodes.append(
+                        ("aten.rms_norm.default", [node_to_slot[x_node]], out_slot, ([], [eps_val], False, None))
+                    )
+                    continue
+
+                if node.target is operator.getitem:
+                    parent, idx = node.args
+                    if parent in tuple_node_to_slots:
+                        node_to_slot[node] = tuple_node_to_slots[parent][int(idx)]
+                        continue
+                    raise NotImplementedError(f"Unsupported getitem on {parent!r}[{idx!r}]")
+
+                op_name = canonicalize_target(node.target)
+
+                # Lower fused inference FlashAttention directly to `aten.sdpa_causal.default`.
+                if op_name == "aten._scaled_dot_product_flash_attention_for_cpu.default":
+                    q_slot = node_to_slot[node.args[0]]
+                    k_slot = node_to_slot[node.args[1]]
+                    v_slot = node_to_slot[node.args[2]]
+                    is_causal = bool(node.args[4]) if len(node.args) > 4 else False
+                    scale = node.kwargs.get("scale", None)
+                    floats = [float(scale)] if scale is not None else []
+                    out_slot = next_slot
+                    next_slot += 1
+                    lowered_nodes.append(
+                        (
+                            "aten.sdpa_causal.default",
+                            [q_slot, k_slot, v_slot],
+                            out_slot,
+                            ([], floats, is_causal, None),
+                        )
+                    )
+                    tuple_node_to_slots[node] = [out_slot, out_slot]
+                    continue
+
+                # Defer 2-D transpose if its ONLY consumer is `aten.mm.default` as RHS.
+                if _is_single_use_mm_rhs_transpose(op_name, node):
+                    deferred_transpose_src[node] = node.args[0]
+                    continue
+
+                # Fuse `aten.mm.default(lhs, deferred_transpose(rhs))` -> `aten.mm_nt.default(lhs, rhs)`.
+                if op_name == "aten.mm.default" and node.args[1] in deferred_transpose_src:
+                    lhs_slot = node_to_slot[node.args[0]]
+                    rhs_orig_slot = node_to_slot[deferred_transpose_src[node.args[1]]]
+                    out_slot = next_slot
+                    next_slot += 1
+                    node_to_slot[node] = out_slot
+                    lowered_nodes.append(
+                        ("aten.mm_nt.default", [lhs_slot, rhs_orig_slot], out_slot, _empty_attrs())
+                    )
+                    continue
+                if op_name == "aten.split_with_sizes.default":
+                    src_slot = node_to_slot[node.args[0]]
+                    sizes = [int(s) for s in node.args[1]]
+                    dim = int(node.args[2]) if len(node.args) > 2 else 0
+                    part_slots: list[int] = []
+                    offset = 0
+                    for sz in sizes:
+                        p_slot = next_slot
+                        next_slot += 1
+                        lowered_nodes.append(
+                            (
+                                "aten.slice.Tensor",
+                                [src_slot],
+                                p_slot,
+                                ([dim, offset, offset + sz, 1], [], False, None),
+                            )
+                        )
+                        part_slots.append(p_slot)
+                        offset += sz
+                    tuple_node_to_slots[node] = part_slots
+                    continue
+                if op_name in _PASSTHROUGH_OPS:
+                    if not node.args or not isinstance(node.args[0], fx.Node):
+                        raise NotImplementedError(
+                            f"Passthrough op '{op_name}' expected a tensor node input"
+                        )
+                    node_to_slot[node] = node_to_slot[node.args[0]]
+                    continue
+
+                # Promote mixed (Tensor, scalar) or (scalar, Tensor) calls on `.Tensor` ops.
+                if (
+                    op_name
+                    in (
+                        "aten.add.Tensor",
+                        "aten.sub.Tensor",
+                        "aten.mul.Tensor",
+                        "aten.div.Tensor",
+                    )
+                    and len(node.args) == 2
+                ):
+                    a0, a1 = node.args
+                    if isinstance(a0, fx.Node) and not isinstance(a1, fx.Node):
+                        scalar_op = op_name.replace(".Tensor", ".Scalar")
+                        int_list = [int(a1)] if isinstance(a1, (int, bool)) else []
+                        out_slot = next_slot
+                        next_slot += 1
+                        node_to_slot[node] = out_slot
+                        lowered_nodes.append(
+                            (scalar_op, [node_to_slot[a0]], out_slot, (int_list, [float(a1)], False, None))
+                        )
+                        continue
+                    if not isinstance(a0, fx.Node) and isinstance(a1, fx.Node):
+                        scalar_slot = next_slot
+                        next_slot += 1
+                        lowered_nodes.append(
+                            ("aten.scalar_tensor.default", [], scalar_slot, ([], [float(a0)], False, "float32"))
+                        )
+                        out_slot = next_slot
+                        next_slot += 1
+                        node_to_slot[node] = out_slot
+                        lowered_nodes.append(
+                            (op_name, [scalar_slot, node_to_slot[a1]], out_slot, _empty_attrs())
+                        )
+                        continue
+
+                # Lower `aten.select.int(x, dim, idx)` -> `slice(dim, idx, idx+1, 1)` + `squeeze(dim)`.
+                if op_name == "aten.select.int":
+                    src_slot = node_to_slot[node.args[0]]
+                    dim = int(node.args[1])
+                    idx = int(node.args[2])
+                    end = _MAX_SLICE_BOUND if idx == -1 else idx + 1
+                    sliced_slot = next_slot
+                    next_slot += 1
+                    lowered_nodes.append(
+                        ("aten.slice.Tensor", [src_slot], sliced_slot, ([dim, idx, end, 1], [], False, None))
+                    )
+                    out_slot = next_slot
+                    next_slot += 1
+                    node_to_slot[node] = out_slot
+                    lowered_nodes.append(
+                        ("aten.squeeze.dims", [sliced_slot], out_slot, ([dim], [], False, None))
+                    )
+                    continue
+
+                # Lower `aten.select_scatter.default(base, src, dim, idx)` -> `unsqueeze(src, dim)` + `slice_scatter`.
+                if op_name == "aten.select_scatter.default":
+                    base_slot = node_to_slot[node.args[0]]
+                    src_slot = node_to_slot[node.args[1]]
+                    dim = int(node.args[2])
+                    idx = int(node.args[3])
+                    end = _MAX_SLICE_BOUND if idx == -1 else idx + 1
+                    unsq_slot = next_slot
+                    next_slot += 1
+                    lowered_nodes.append(
+                        ("aten.unsqueeze.default", [src_slot], unsq_slot, ([dim], [], False, None))
+                    )
+                    out_slot = next_slot
+                    next_slot += 1
+                    node_to_slot[node] = out_slot
+                    lowered_nodes.append(
+                        (
+                            "aten.slice_scatter.default",
+                            [base_slot, unsq_slot],
+                            out_slot,
+                            ([dim, idx, end, 1], [], False, None),
+                        )
+                    )
+                    continue
+
+                if op_name not in self._supported_ops:
+                    raise NotImplementedError(
+                        f"ATen operator '{op_name}' is not supported by cubecl-torch. "
+                        f"Supported ops: {sorted(self._supported_ops)}"
+                    )
+
+                tensor_args, attrs = _lower_op_args(op_name, node)
+                input_slots = [node_to_slot[arg] for arg in tensor_args]
+                out_slot = next_slot
+                next_slot += 1
+                node_to_slot[node] = out_slot
+                lowered_nodes.append((op_name, input_slots, out_slot, attrs))
+            elif node.op == "output":
+                raw_out = node.args[0]
+                if isinstance(raw_out, fx.Node):
+                    returns_single = True
+                    output_slots = [node_to_slot[raw_out]]
+                    output_layout = [0]
+                elif isinstance(raw_out, (tuple, list)):
+                    returns_single = False
+                    for item in raw_out:
+                        if item is None:
+                            output_layout.append(None)
+                        elif isinstance(item, fx.Node):
+                            output_layout.append(len(output_slots))
+                            output_slots.append(node_to_slot[item])
+                        else:
+                            raise ValueError(f"Unsupported FX output item: {item!r}")
+                else:
+                    raise ValueError(f"Unsupported FX output payload: {raw_out!r}")
+            else:
+                raise NotImplementedError(
+                    f"Unsupported FX node kind '{node.op}' (target={node.target!r})"
+                )
+
+        if not output_slots and not output_layout:
+            raise ValueError("FX graph produced no output slots")
+
+        compiled_plan = self.engine.compile_plan(
+            num_inputs,
+            next_slot,
+            lowered_nodes,
+            output_slots,
+        )
+
+        def execute(*args: torch.Tensor) -> Any:
+            prepared = [self._prepare_runtime_input(arg) for arg in args]
+            raw_outputs = compiled_plan.run_cached(prepared)
+            tensors = [
+                _payload_to_tensor(raw_bytes, shape, dtype_name)
+                for raw_bytes, shape, dtype_name in raw_outputs
+            ]
+            if returns_single:
+                return tensors[0]
+            return tuple(None if idx is None else tensors[idx] for idx in output_layout)
+
+        return make_boxed_func(execute)
+
+    def make_dynamo_backend(self) -> Callable[..., Any]:
+        """Wraps `compile_fx` with AOTAutograd and core ATen decompositions."""
+        aot_train = aot_autograd(
+            fw_compiler=self.compile_fx,
+            bw_compiler=self.compile_fx,
+            decompositions=_build_decompositions(fuse_sdpa=False),
+        )
+        aot_infer = aot_autograd(
+            fw_compiler=self.compile_fx,
+            bw_compiler=self.compile_fx,
+            decompositions=_build_decompositions(fuse_sdpa=True),
+        )
+
+        def backend(gm: fx.GraphModule, example_inputs: list[torch.Tensor]) -> Callable[..., Any]:
+            if not torch.is_grad_enabled():
+                return aot_infer(gm, example_inputs)
+            with sdpa_kernel(SDPBackend.MATH):
+                return aot_train(gm, example_inputs)
+
+        return backend

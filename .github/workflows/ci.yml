@@ -1,0 +1,80 @@
+name: cubecl-torch Python Bindings CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-docs:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt -- --check
+      - name: Run clippy
+        run: cargo clippy --all-targets --no-deps -- -D warnings
+      - name: Build rustdoc
+        run: cargo doc --no-deps
+
+  backend-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: wgpu-wgsl
+            os: ubuntu-22.04
+            features: wgpu
+            run_tests: true
+          - name: wgpu-spirv
+            os: ubuntu-22.04
+            features: wgpu-spirv
+            run_tests: true
+          - name: cpu
+            os: ubuntu-22.04
+            features: cpu
+            run_tests: true
+          - name: cuda-check
+            os: ubuntu-22.04
+            features: cuda
+            run_tests: false
+          - name: hip-check
+            os: ubuntu-22.04
+            features: hip
+            run_tests: false
+          - name: metal
+            os: macos-14
+            features: metal
+            run_tests: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check backend feature compilation (${{ matrix.features }})
+        if: ${{ !matrix.run_tests }}
+        run: cargo check --all-targets --no-default-features --features ${{ matrix.features }}
+      - name: Run Rust unit tests (${{ matrix.features }})
+        if: ${{ matrix.run_tests }}
+        run: cargo test --no-default-features --features ${{ matrix.features }}
+
+  python-e2e:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python dependencies & build wheel
+        run: |
+          uv venv
+          uv pip install maturin pytest numpy torch
+          uv run --no-sync maturin develop --uv --release --no-default-features --features cpu
+      - name: Run PyTorch E2E, gradcheck, edge-case, and soak tests
+        run: uv run --no-sync pytest -v

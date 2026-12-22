@@ -1,0 +1,33 @@
+# Maturin and Python packaging configuration for `torch-cubecl`, including the
+# `torch_dynamo_backends` entry point for automatic `torch.compile(backend="cubecl")` discovery.
+
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "torch-cubecl"
+version = "0.1.0"
+description = "PyTorch torch.compile backend powered by CubeCL (Vulkan/SPIR-V, CPU, CUDA, HIP, Metal)"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "torch>=2.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.entry-points."torch_dynamo_backends"]
+cubecl = "torch_cubecl:cubecl_backend"
+
+[tool.maturin]
+python-source = "python"
+module-name = "torch_cubecl._cubecl_torch"
+features = ["extension-module"]
+manifest-path = "Cargo.toml"
+
+[tool.pytest.ini_options]
+testpaths = ["python/torch_cubecl/tests"]

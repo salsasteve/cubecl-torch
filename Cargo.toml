@@ -1,0 +1,43 @@
+# Rust + PyO3 manifest for `cubecl-torch`, a PyTorch `torch.compile` backend powered by CubeCL.
+
+[package]
+name = "cubecl-torch"
+description = "PyTorch torch.compile (TorchDynamo + AOTAutograd) backend powered by CubeCL."
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+
+[lib]
+name = "_cubecl_torch"
+crate-type = ["cdylib", "rlib"]
+
+[lints.rust]
+warnings = "warn"
+
+[lints.clippy]
+doc_markdown = "warn"
+redundant_field_names = "allow"
+
+[lints.rustdoc]
+broken_intra_doc_links = "warn"
+invalid_html_tags = "warn"
+
+[features]
+default = ["wgpu-spirv"]
+# Enable PyO3 extension-module linking when building Python wheels via maturin.
+extension-module = ["pyo3/extension-module"]
+# Portable CubeCL runtime backends.
+wgpu = ["cubecl/wgpu"]
+wgpu-spirv = ["wgpu", "cubecl/wgpu-spirv"]
+cpu = ["cubecl/cpu"]
+cuda = ["cubecl/cuda"]
+hip = ["cubecl/hip"]
+metal = ["cubecl/metal"]
+
+[dependencies]
+bytemuck = "1.16.1"
+cubecl = { git = "https://github.com/tracel-ai/cubecl.git", rev = "77de845e04296b99bc6f560c10af8095b5bdd02e", default-features = true }
+half = { version = "2.5", default-features = false, features = ["alloc", "num-traits", "serde"] }
+pyo3 = { version = "0.24", features = ["abi3-py310"] }
+thiserror = "2"
