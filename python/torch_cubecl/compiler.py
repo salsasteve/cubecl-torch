@@ -30,10 +30,9 @@ def _cubecl_sdpa_fwd(
     k: torch.Tensor,
     v: torch.Tensor,
     is_causal: bool,
-    scale: float,
+    scale: float | None,
 ) -> torch.Tensor:
-    eff_scale = None if scale <= 0.0 else scale
-    return F.scaled_dot_product_attention(q, k, v, is_causal=is_causal, scale=eff_scale)
+    return F.scaled_dot_product_attention(q, k, v, is_causal=is_causal, scale=scale)
 
 
 @_cubecl_sdpa_fwd.register_fake
@@ -42,7 +41,7 @@ def _cubecl_sdpa_fwd_fake(
     k: torch.Tensor,
     v: torch.Tensor,
     is_causal: bool,
-    scale: float,
+    scale: float | None,
 ) -> torch.Tensor:
     return torch.empty_like(q)
 
@@ -52,9 +51,9 @@ def _cubecl_sdpa_lse(
     q: torch.Tensor,
     k: torch.Tensor,
     is_causal: bool,
-    scale: float,
+    scale: float | None,
 ) -> torch.Tensor:
-    return q.new_empty(q.shape[:3], dtype=torch.float32)
+    return _sdpa_reference_lse(q, k, is_causal, scale)
 
 
 @_cubecl_sdpa_lse.register_fake
@@ -62,7 +61,7 @@ def _cubecl_sdpa_lse_fake(
     q: torch.Tensor,
     k: torch.Tensor,
     is_causal: bool,
-    scale: float,
+    scale: float | None,
 ) -> torch.Tensor:
     return q.new_empty(q.shape[:3], dtype=torch.float32)
 
@@ -76,9 +75,9 @@ def _cubecl_sdpa_bwd_dq(
     lse: torch.Tensor,
     d_vec: torch.Tensor,
     is_causal: bool,
-    scale: float,
+    scale: float | None,
 ) -> torch.Tensor:
-    return torch.empty_like(q)
+    return _sdpa_reference_grads(q, k, v, dout, is_causal, scale)[0]
 
 
 @_cubecl_sdpa_bwd_dq.register_fake
@@ -90,7 +89,7 @@ def _cubecl_sdpa_bwd_dq_fake(
     lse: torch.Tensor,
     d_vec: torch.Tensor,
     is_causal: bool,
-    scale: float,
+    scale: float | None,
 ) -> torch.Tensor:
     return torch.empty_like(q)
 
@@ -104,9 +103,9 @@ def _cubecl_sdpa_bwd_dk(
     lse: torch.Tensor,
     d_vec: torch.Tensor,
     is_causal: bool,
-    scale: float,
+    scale: float | None,
 ) -> torch.Tensor:
-    return torch.empty_like(k)
+    return _sdpa_reference_grads(q, k, v, dout, is_causal, scale)[1]
 
 
 @_cubecl_sdpa_bwd_dk.register_fake
@@ -118,7 +117,7 @@ def _cubecl_sdpa_bwd_dk_fake(
     lse: torch.Tensor,
     d_vec: torch.Tensor,
     is_causal: bool,
-    scale: float,
+    scale: float | None,
 ) -> torch.Tensor:
     return torch.empty_like(k)
 
@@ -130,9 +129,15 @@ def _cubecl_sdpa_bwd_dv(
     dout: torch.Tensor,
     lse: torch.Tensor,
     is_causal: bool,
-    scale: float,
+    scale: float | None,
 ) -> torch.Tensor:
-    return torch.empty_like(k)
+    scale = q.shape[-1] ** -0.5 if scale is None else scale
+    scores = q @ k.transpose(-2, -1) * scale
+    if is_causal:
+        mask = torch.ones(scores.shape[-2:], dtype=torch.bool, device=scores.device).tril()
+        scores = scores.masked_fill(~mask, float("-inf"))
+    probabilities = (scores - lse.unsqueeze(-1)).exp()
+    return probabilities.transpose(-2, -1) @ dout
 
 
 @_cubecl_sdpa_bwd_dv.register_fake
@@ -142,9 +147,48 @@ def _cubecl_sdpa_bwd_dv_fake(
     dout: torch.Tensor,
     lse: torch.Tensor,
     is_causal: bool,
-    scale: float,
+    scale: float | None,
 ) -> torch.Tensor:
     return torch.empty_like(k)
+
+
+def _sdpa_reference_lse(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    is_causal: bool,
+    scale: float | None,
+) -> torch.Tensor:
+    scale = q.shape[-1] ** -0.5 if scale is None else scale
+    scores = q @ k.transpose(-2, -1) * scale
+    if is_causal:
+        mask = torch.ones(scores.shape[-2:], dtype=torch.bool, device=scores.device).tril()
+        scores = scores.masked_fill(~mask, float("-inf"))
+    return torch.logsumexp(scores, dim=-1)
+
+
+def _sdpa_reference_grads(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    dout: torch.Tensor,
+    is_causal: bool,
+    scale: float | None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Eager fallback; compiled graphs lower the custom backward ops to Rust instead."""
+    scale = q.shape[-1] ** -0.5 if scale is None else scale
+    lse = _sdpa_reference_lse(q, k, is_causal, scale).unsqueeze(-1)
+    scores = q @ k.transpose(-2, -1) * scale
+    if is_causal:
+        mask = torch.ones(scores.shape[-2:], dtype=torch.bool, device=scores.device).tril()
+        scores = scores.masked_fill(~mask, float("-inf"))
+    probabilities = (scores - lse).exp()
+    d_vec = ((probabilities @ v) * dout).sum(dim=-1, keepdim=True)
+    d_scores = probabilities * ((dout @ v.transpose(-2, -1)) - d_vec) * scale
+    return (
+        d_scores @ k,
+        d_scores.transpose(-2, -1) @ q,
+        probabilities.transpose(-2, -1) @ dout,
+    )
 
 
 def _sdpa_setup_context(ctx: Any, inputs: tuple[Any, ...], output: torch.Tensor) -> None:
@@ -209,7 +253,7 @@ def _rewrite_sdpa_for_training(gm: fx.GraphModule) -> None:
                 continue
             if isinstance(q_val.shape[-1], int) and q_val.shape[-1] > 128:
                 continue
-        scale_val = -1.0 if scale is None else float(scale)
+        scale_val = None if scale is None else float(scale)
         with gm.graph.inserting_before(node):
             q_c = gm.graph.call_method("contiguous", (args[0],))
             k_c = gm.graph.call_method("contiguous", (args[1],))
@@ -286,6 +330,11 @@ def _dtype_to_name(dtype: torch.dtype | None) -> str | None:
     if name is None:
         raise NotImplementedError(f"Unsupported PyTorch dtype attribute: {dtype!r}")
     return name
+
+
+def _result_dtype(node: fx.Node) -> torch.dtype | None:
+    value = node.meta.get("val", node.meta.get("example_value"))
+    return value.dtype if isinstance(value, torch.Tensor) else None
 
 
 def _build_decompositions(*, fuse_sdpa: bool = False) -> dict[Any, Callable[..., Any]]:
@@ -368,7 +417,7 @@ def _lower_op_args(
 
     # --- Binary/ternary ops with optional scalar multipliers ---
     if op_name in ("aten.add.Tensor", "aten.sub.Tensor"):
-        alpha = kwargs.get("alpha", 1)
+        alpha = node.kwargs.get("alpha", 1)
         if alpha != 1:
             raise NotImplementedError(
                 f"Operator '{op_name}' only supports alpha=1, got alpha={alpha!r}"
@@ -377,7 +426,7 @@ def _lower_op_args(
 
     if op_name == "aten.addmm.default":
         beta = kwargs.get("beta", 1)
-        alpha = kwargs.get("alpha", 1)
+        alpha = node.kwargs.get("alpha", 1)
         if beta != 1 or alpha != 1:
             raise NotImplementedError(
                 f"Operator '{op_name}' only supports beta=1 and alpha=1, "
@@ -430,24 +479,24 @@ def _lower_op_args(
     if op_name == "aten.full.default":
         shape = [_resolve_int(d, sym_env) for d in args[0]]
         fill_value = _resolve_float(args[1], sym_env)
-        dtype_name = _dtype_to_name(kwargs.get("dtype", None))
+        dtype_name = _dtype_to_name(kwargs.get("dtype", None) or _result_dtype(node))
         return ([], (shape, [fill_value], False, dtype_name))
 
     if op_name == "aten.full_like.default":
         fill_value = _resolve_float(args[1], sym_env)
-        dtype_name = _dtype_to_name(kwargs.get("dtype", None))
+        dtype_name = _dtype_to_name(kwargs.get("dtype", None) or _result_dtype(node))
         return ([args[0]], ([], [fill_value], False, dtype_name))
 
     if op_name == "aten.scalar_tensor.default":
         val = _resolve_float(args[0], sym_env)
-        dtype_name = _dtype_to_name(kwargs.get("dtype", None))
+        dtype_name = _dtype_to_name(kwargs.get("dtype", None) or _result_dtype(node))
         return ([], ([], [val], False, dtype_name))
 
     if op_name == "aten.arange.start_step":
         start = _resolve_float(args[0], sym_env)
         end = _resolve_float(args[1], sym_env)
         step = _resolve_float(args[2], sym_env) if len(args) > 2 else 1.0
-        dtype_name = _dtype_to_name(kwargs.get("dtype", torch.int64))
+        dtype_name = _dtype_to_name(kwargs.get("dtype", None) or _result_dtype(node))
         return ([], ([], [start, end, step], False, dtype_name))
 
     # --- Shape / view / slicing / concat / pad ops ---
@@ -501,12 +550,15 @@ def _lower_op_args(
         else:
             dims = [int(raw_dims)]
         keepdim = bool(args[2]) if len(args) > 2 else bool(kwargs.get("keepdim", False))
-        return ([args[0]], (dims, [], keepdim, None))
+        requested_dtype = kwargs.get("dtype", args[3] if len(args) > 3 else None)
+        dtype_name = _dtype_to_name(requested_dtype)
+        return ([args[0]], (dims, [], keepdim, dtype_name))
 
     if op_name in ("aten.any.dim", "aten.cumsum.default"):
         dim = int(args[1]) if len(args) > 1 else 0
         keepdim = bool(args[2]) if len(args) > 2 else bool(kwargs.get("keepdim", False))
-        return ([args[0]], ([dim], [], keepdim, None))
+        dtype_name = _dtype_to_name(kwargs.get("dtype", None)) if op_name == "aten.cumsum.default" else None
+        return ([args[0]], ([dim], [], keepdim, dtype_name))
 
     # --- Indexing / embedding / gather / scatter ops ---
     if op_name == "aten.embedding.default":
@@ -526,7 +578,9 @@ def _lower_op_args(
         return ([args[0], args[2]], ([dim], [], False, None))
 
     if op_name == "aten.index.Tensor":
-        indices_list = [idx for idx in args[1] if idx is not None]
+        if any(idx is None for idx in args[1]):
+            raise NotImplementedError("CubeCL only supports leading, contiguous index tensors")
+        indices_list = list(args[1])
         if not indices_list or len(indices_list) > 2:
             raise NotImplementedError(
                 f"Operator '{op_name}' supports 1 or 2 index tensors, got {args[1]!r}"
@@ -534,7 +588,9 @@ def _lower_op_args(
         return ([args[0], *indices_list], _empty_attrs())
 
     if op_name == "aten.index_put.default":
-        indices_list = [idx for idx in args[1] if idx is not None]
+        if any(idx is None for idx in args[1]):
+            raise NotImplementedError("CubeCL only supports leading, contiguous index tensors")
+        indices_list = list(args[1])
         if not isinstance(args[1], (list, tuple)) or not (1 <= len(indices_list) <= 2):
             raise NotImplementedError(
                 f"Operator '{op_name}' currently supports 1 or 2 index tensors, got {args[1]!r}"
@@ -560,8 +616,12 @@ def _tensor_to_payload(tensor: torch.Tensor) -> tuple[bytes, list[int], str]:
     dtype_name = _TORCH_TO_CANONICAL_DTYPE.get(tensor.dtype)
     if dtype_name is None:
         raise NotImplementedError(f"Unsupported PyTorch dtype: {tensor.dtype}")
+    if tensor.device.type != "cpu":
+        raise NotImplementedError(
+            f"CubeCL expects CPU-hosted PyTorch inputs, got {tensor.device}"
+        )
 
-    cpu_contig = tensor.detach().contiguous().cpu()
+    cpu_contig = tensor.detach().contiguous()
     if tensor.dtype == torch.bfloat16:
         raw_bytes = cpu_contig.view(torch.uint16).numpy().tobytes()
     else:
@@ -617,6 +677,15 @@ def _find_rms_norm_fusions(
                 continue
             mean_node, eps_val = add_node.args[0], float(add_node.args[1])
             if not isinstance(mean_node, fx.Node) or canonicalize_target(mean_node.target) != "aten.mean.dim":
+                continue
+            x_val = x_node.meta.get("val", x_node.meta.get("example_value"))
+            raw_dims = mean_node.args[1]
+            dims = list(raw_dims) if isinstance(raw_dims, (list, tuple)) else [raw_dims]
+            keepdim = bool(mean_node.args[2]) if len(mean_node.args) > 2 else False
+            if not isinstance(x_val, torch.Tensor) or not keepdim:
+                continue
+            axes = {int(d) + x_val.ndim if int(d) < 0 else int(d) for d in dims}
+            if axes != {x_val.ndim - 1}:
                 continue
             pow_node = mean_node.args[0]
             if not isinstance(pow_node, fx.Node) or canonicalize_target(pow_node.target) != "aten.pow.Tensor_Scalar":
@@ -692,6 +761,8 @@ class CubeCLCompiler:
                 self._device_cache = {
                     k: v for k, v in self._device_cache.items() if v[0]() is not None
                 }
+                while len(self._device_cache) >= 512:
+                    self._device_cache.pop(next(iter(self._device_cache)))
             raw_bytes, shape, dtype_name = _tensor_to_payload(tensor)
             dev_tensor = self.engine.upload_tensor(raw_bytes, shape, dtype_name)
             try:
@@ -730,6 +801,23 @@ class CubeCLCompiler:
         output_layout: list[int | None] = []
         returns_single = False
 
+        def lower_cast(arg: fx.Node, dtype: torch.dtype) -> int:
+            nonlocal next_slot
+            slot = node_to_slot[arg]
+            if _result_dtype(arg) == dtype:
+                return slot
+            cast_slot = next_slot
+            next_slot += 1
+            lowered_nodes.append(
+                (
+                    "aten._to_copy.default",
+                    [slot],
+                    cast_slot,
+                    ([], [], False, _dtype_to_name(dtype)),
+                )
+            )
+            return cast_slot
+
         for node in gm.graph.nodes:
             if node in rms_skip_nodes or node in sym_nodes:
                 continue
@@ -751,7 +839,13 @@ class CubeCLCompiler:
                 if node.target is operator.getitem:
                     parent, idx = node.args
                     if parent in tuple_node_to_slots:
-                        node_to_slot[node] = tuple_node_to_slots[parent][_resolve_int(idx, sym_env)]
+                        index = _resolve_int(idx, sym_env)
+                        slots = tuple_node_to_slots[parent]
+                        if index >= len(slots):
+                            raise NotImplementedError(
+                                f"Tuple result {index} of {parent.target!r} is not supported"
+                            )
+                        node_to_slot[node] = slots[index]
                         continue
                     raise NotImplementedError(f"Unsupported getitem on {parent!r}[{idx!r}]")
 
@@ -762,8 +856,8 @@ class CubeCLCompiler:
                     rust_op, n_tensors = _SDPA_CUSTOM_OP_MAP[op_name]
                     in_slots = [node_to_slot[node.args[i]] for i in range(n_tensors)]
                     is_causal = bool(node.args[n_tensors])
-                    scale = _resolve_float(node.args[n_tensors + 1], sym_env)
-                    floats = [scale] if scale > 0.0 else []
+                    raw_scale = _resolve_val(node.args[n_tensors + 1], sym_env)
+                    floats = [] if raw_scale is None else [float(raw_scale)]
                     out_slot = next_slot
                     next_slot += 1
                     node_to_slot[node] = out_slot
@@ -774,6 +868,9 @@ class CubeCLCompiler:
 
                 # Lower fused inference FlashAttention directly to `aten.sdpa_causal.default`.
                 if op_name == "aten._scaled_dot_product_flash_attention_for_cpu.default":
+                    dropout_p = node.args[3] if len(node.args) > 3 else 0.0
+                    if float(dropout_p) != 0.0:
+                        raise NotImplementedError("CubeCL flash attention requires dropout_p=0")
                     q_slot = node_to_slot[node.args[0]]
                     k_slot = node_to_slot[node.args[1]]
                     v_slot = node_to_slot[node.args[2]]
@@ -790,7 +887,7 @@ class CubeCLCompiler:
                             ([], floats, is_causal, None),
                         )
                     )
-                    tuple_node_to_slots[node] = [out_slot, out_slot]
+                    tuple_node_to_slots[node] = [out_slot]
                     continue
 
                 # Defer 2-D transpose if its ONLY consumer is `aten.mm.default` as RHS.
@@ -853,28 +950,39 @@ class CubeCLCompiler:
                     a0_is_tensor = isinstance(a0, fx.Node) and a0 not in sym_nodes
                     a1_is_tensor = isinstance(a1, fx.Node) and a1 not in sym_nodes
                     if a0_is_tensor and not a1_is_tensor:
-                        scalar_val = _resolve_val(a1, sym_env)
+                        alpha = node.kwargs.get("alpha", 1)
+                        scalar_val = _resolve_val(a1, sym_env) * alpha
                         scalar_op = op_name.replace(".Tensor", ".Scalar")
                         int_list = [int(scalar_val)] if isinstance(scalar_val, (int, bool)) else []
+                        result_dtype = _result_dtype(node)
+                        input_slot = lower_cast(a0, result_dtype) if result_dtype is not None else node_to_slot[a0]
                         out_slot = next_slot
                         next_slot += 1
                         node_to_slot[node] = out_slot
                         lowered_nodes.append(
-                            (scalar_op, [node_to_slot[a0]], out_slot, (int_list, [float(scalar_val)], False, None))
+                            (scalar_op, [input_slot], out_slot, (int_list, [float(scalar_val)], False, None))
                         )
                         continue
                     if not a0_is_tensor and a1_is_tensor:
-                        scalar_val = _resolve_val(a0, sym_env)
+                        alpha = node.kwargs.get("alpha", 1)
+                        scalar_val = _resolve_val(a0, sym_env) * alpha
+                        result_dtype = _result_dtype(node) or torch.float32
                         scalar_slot = next_slot
                         next_slot += 1
                         lowered_nodes.append(
-                            ("aten.scalar_tensor.default", [], scalar_slot, ([], [float(scalar_val)], False, "float32"))
+                            (
+                                "aten.scalar_tensor.default",
+                                [],
+                                scalar_slot,
+                                ([], [float(scalar_val)], False, _dtype_to_name(result_dtype)),
+                            )
                         )
+                        input_slot = lower_cast(a1, result_dtype)
                         out_slot = next_slot
                         next_slot += 1
                         node_to_slot[node] = out_slot
                         lowered_nodes.append(
-                            (op_name, [scalar_slot, node_to_slot[a1]], out_slot, _empty_attrs())
+                            (op_name, [scalar_slot, input_slot], out_slot, _empty_attrs())
                         )
                         continue
 
@@ -929,7 +1037,65 @@ class CubeCLCompiler:
                     )
 
                 tensor_args, attrs = _lower_op_args(op_name, node, sym_env)
+                binary_ops = {
+                    "aten.add.Tensor",
+                    "aten.sub.Tensor",
+                    "aten.mul.Tensor",
+                    "aten.div.Tensor",
+                }
+                compare_ops = {
+                    "aten.eq.Tensor",
+                    "aten.ne.Tensor",
+                    "aten.lt.Tensor",
+                    "aten.le.Tensor",
+                    "aten.gt.Tensor",
+                    "aten.ge.Tensor",
+                }
+                scalar_ops = {
+                    "aten.add.Scalar",
+                    "aten.sub.Scalar",
+                    "aten.mul.Scalar",
+                    "aten.div.Scalar",
+                    "aten.pow.Tensor_Scalar",
+                    "aten.bitwise_and.Scalar",
+                    "aten.fmod.Scalar",
+                    "aten.clamp.default",
+                }
+                scalar_compare_ops = {
+                    "aten.eq.Scalar",
+                    "aten.ne.Scalar",
+                    "aten.lt.Scalar",
+                    "aten.le.Scalar",
+                    "aten.gt.Scalar",
+                    "aten.ge.Scalar",
+                }
                 input_slots = [node_to_slot[arg] for arg in tensor_args]
+                arg_dtypes = [_result_dtype(arg) for arg in tensor_args]
+                if op_name in binary_ops | compare_ops and all(arg_dtypes):
+                    common_dtype = torch.promote_types(arg_dtypes[0], arg_dtypes[1])
+                    if op_name == "aten.div.Tensor":
+                        common_dtype = _result_dtype(node) or common_dtype
+                    input_slots = [
+                        lower_cast(arg, common_dtype) for arg in tensor_args
+                    ]
+                elif op_name in scalar_ops and arg_dtypes[0] is not None:
+                    result_dtype = _result_dtype(node)
+                    if result_dtype is not None:
+                        input_slots = [lower_cast(tensor_args[0], result_dtype)]
+                elif op_name in scalar_compare_ops and arg_dtypes[0] is not None:
+                    if not arg_dtypes[0].is_floating_point and not attrs[0]:
+                        input_slots = [lower_cast(tensor_args[0], torch.float32)]
+                elif op_name in ("aten.sum.dim_IntList", "aten.mean.dim", "aten.cumsum.default") and attrs[3]:
+                    input_slots = [
+                        lower_cast(tensor_args[0], _CANONICAL_TO_TORCH_DTYPE[attrs[3]])
+                    ]
+                elif op_name == "aten.where.self" and all(arg_dtypes):
+                    branch_dtype = torch.promote_types(arg_dtypes[1], arg_dtypes[2])
+                    input_slots = [
+                        input_slots[0],
+                        lower_cast(tensor_args[1], branch_dtype),
+                        lower_cast(tensor_args[2], branch_dtype),
+                    ]
                 out_slot = next_slot
                 next_slot += 1
                 node_to_slot[node] = out_slot
@@ -1062,7 +1228,7 @@ class CubeCLCompiler:
             cached = plan_cache.get(sym_key)
             if cached is None:
                 if len(plan_cache) >= 256:
-                    plan_cache.clear()
+                    plan_cache.pop(next(iter(plan_cache)))
                 cached = self._lower_plan(gm, rms_fused_map, rms_skip_nodes, sym_nodes, sym_env)
                 plan_cache[sym_key] = cached
             compiled_plan, output_layout, returns_single = cached

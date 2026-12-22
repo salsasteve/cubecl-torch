@@ -73,8 +73,11 @@ uv run --no-sync python examples/benchmark_backends.py
 ## Testing
 
 ```bash
-# Rust unit tests
-cargo test
+# Default Vulkan/SPIR-V Rust unit tests
+cargo test --lib
+
+# CPU Rust unit tests; run separately and allow several minutes
+CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo test --no-default-features --features cpu --lib
 
 # Python E2E, autograd gradcheck, edge-case, and 600-step memory-soak tests
 uv run --no-sync pytest -v

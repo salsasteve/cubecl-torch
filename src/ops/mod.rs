@@ -169,10 +169,11 @@ pub(crate) fn validate_f32_contiguous(op: &str, inputs: &[&CubeTensor]) -> Resul
 
 /// Computes the promoted floating-point [`DType`] across `inputs` (preferring `F32` when mixed).
 pub(crate) fn promoted_float_dtype(inputs: &[&CubeTensor]) -> DType {
-    if inputs.iter().any(|t| t.dtype() == DType::F32) {
+    let first = inputs.first().map_or(DType::F32, |t| t.dtype());
+    if inputs.iter().any(|t| t.dtype() != first) {
         DType::F32
     } else {
-        inputs.first().map_or(DType::F32, |t| t.dtype())
+        first
     }
 }
 

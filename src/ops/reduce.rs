@@ -34,7 +34,13 @@ fn sum_axis_f32_kernel(input: &[f32], out: &mut [f32], axis_len: u32, inner: u32
 
 /// Single-axis `i32`/`bool` sum reduction over `[outer, axis_len, inner] -> [outer, inner]`.
 #[cube(launch_unchecked)]
-fn sum_axis_i32_kernel(input: &[i32], out: &mut [i32], axis_len: u32, inner: u32) {
+fn sum_axis_i32_kernel(
+    input: &[i32],
+    out: &mut [i32],
+    overflow: &mut [Atomic<u32>],
+    axis_len: u32,
+    inner: u32,
+) {
     if ABSOLUTE_POS < out.len() {
         let idx = ABSOLUTE_POS as u32;
         let inner_i = idx % inner;
@@ -42,7 +48,12 @@ fn sum_axis_i32_kernel(input: &[i32], out: &mut [i32], axis_len: u32, inner: u32
         let base = outer_i * axis_len * inner + inner_i;
         let mut acc = 0i32;
         for a in 0..axis_len {
-            acc += input[(base + a * inner) as usize];
+            let value = input[(base + a * inner) as usize];
+            let next = acc + value;
+            if (value > 0 && next < acc) || (value < 0 && next > acc) {
+                overflow[0].store(1u32);
+            }
+            acc = next;
         }
         out[ABSOLUTE_POS] = acc;
     }
@@ -59,7 +70,7 @@ fn amax_axis_f32_kernel(input: &[f32], out: &mut [f32], axis_len: u32, inner: u3
         let mut best = input[base as usize];
         for a in 1..axis_len {
             let v = input[(base + a * inner) as usize];
-            if v > best {
+            if v.is_nan() || v > best {
                 best = v;
             }
         }
@@ -256,17 +267,27 @@ fn reduce_one_axis(
                 inner as u32,
             );
         },
-        _ => unsafe {
-            sum_axis_i32_kernel::launch_unchecked(
-                runtime.client(),
-                cube_count,
-                cube_dim,
-                BufferArg::from_raw_parts(cur.handle().clone(), cur.numel()),
-                BufferArg::from_raw_parts(out.handle().clone(), out.numel()),
-                axis_len as u32,
-                inner as u32,
-            );
-        },
+        _ => {
+            let overflow = runtime.upload_bytes(bytemuck::cast_slice(&[0u32]));
+            unsafe {
+                sum_axis_i32_kernel::launch_unchecked(
+                    runtime.client(),
+                    cube_count,
+                    cube_dim,
+                    BufferArg::from_raw_parts(cur.handle().clone(), cur.numel()),
+                    BufferArg::from_raw_parts(out.handle().clone(), out.numel()),
+                    BufferArg::from_raw_parts(overflow.clone(), 1),
+                    axis_len as u32,
+                    inner as u32,
+                );
+            }
+            let flag = runtime.download_bytes(overflow)?;
+            if bytemuck::cast_slice::<u8, u32>(&flag)[0] != 0 {
+                return Err(CubeTorchError::RuntimeExecution {
+                    detail: "integer sum exceeds the supported i32 accumulator".to_string(),
+                });
+            }
+        }
     }
     Ok(out)
 }
@@ -333,7 +354,7 @@ impl OpKernel for MeanDimKernel {
         for axis in axes {
             cur = reduce_one_axis(self.name(), runtime, &cur, axis, attrs.flag, 0)?;
         }
-        if cur.numel() == 0 || count <= 1 {
+        if cur.numel() == 0 || count == 1 {
             return Ok(cur);
         }
         let out = CubeTensor::empty(runtime, cur.shape().to_vec(), cur.dtype())?;

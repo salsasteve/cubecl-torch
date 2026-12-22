@@ -233,14 +233,14 @@ impl GraphExecutor for DefaultGraphExecutor {
                 .collect::<Result<Vec<_>>>()?;
 
             let t0 = if profile {
-                let _ = runtime.sync();
+                runtime.sync()?;
                 Some(std::time::Instant::now())
             } else {
                 None
             };
             let output_tensor = kernel.execute(runtime, &input_refs, &node.attrs)?;
             if let Some(start) = t0 {
-                let _ = runtime.sync();
+                runtime.sync()?;
                 let entry = op_times
                     .entry(node.op_name.clone())
                     .or_insert((0, std::time::Duration::ZERO));

@@ -12,7 +12,7 @@ description = "PyTorch torch.compile backend powered by CubeCL (Vulkan/SPIR-V, C
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
-    "torch>=2.2",
+    "torch>=2.4",
 ]
 
 [project.optional-dependencies]

@@ -135,6 +135,12 @@ pub trait ComputeRuntime: Send + Sync {
     /// the device handle.
     fn download_bytes(&self, handle: Handle) -> Result<Vec<u8>>;
 
+    /// Reads several device buffers with one batched runtime request.
+    ///
+    /// # Errors
+    /// Returns [`CubeTorchError::RuntimeExecution`] if any readback fails.
+    fn download_bytes_batch(&self, handles: Vec<Handle>) -> Result<Vec<Vec<u8>>>;
+
     /// Blocks until all queued kernels on this runtime's stream have finished executing.
     ///
     /// # Errors
@@ -199,6 +205,15 @@ impl ComputeRuntime for CubeClientRuntime {
         self.client
             .read_one(handle)
             .map(|bytes| bytes.to_vec())
+            .map_err(|err| CubeTorchError::RuntimeExecution {
+                detail: err.to_string(),
+            })
+    }
+
+    fn download_bytes_batch(&self, handles: Vec<Handle>) -> Result<Vec<Vec<u8>>> {
+        self.client
+            .read(handles)
+            .map(|chunks| chunks.into_iter().map(|bytes| bytes.to_vec()).collect())
             .map_err(|err| CubeTorchError::RuntimeExecution {
                 detail: err.to_string(),
             })
