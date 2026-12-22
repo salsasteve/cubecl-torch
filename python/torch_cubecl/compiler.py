@@ -18,7 +18,211 @@ from torch._decomp import core_aten_decompositions, get_decompositions
 from torch._dynamo.backends.common import aot_autograd
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+import torch.nn.functional as F
 from torch_cubecl import _cubecl_torch
+
+
+# --- Custom PyTorch ops for fused O(1)-VRAM FlashAttention forward & backward ---
+
+@torch.library.custom_op("cubecl::sdpa_fwd", mutates_args=())
+def _cubecl_sdpa_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    is_causal: bool,
+    scale: float,
+) -> torch.Tensor:
+    eff_scale = None if scale <= 0.0 else scale
+    return F.scaled_dot_product_attention(q, k, v, is_causal=is_causal, scale=eff_scale)
+
+
+@_cubecl_sdpa_fwd.register_fake
+def _cubecl_sdpa_fwd_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    is_causal: bool,
+    scale: float,
+) -> torch.Tensor:
+    return torch.empty_like(q)
+
+
+@torch.library.custom_op("cubecl::sdpa_lse", mutates_args=())
+def _cubecl_sdpa_lse(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    is_causal: bool,
+    scale: float,
+) -> torch.Tensor:
+    return q.new_empty(q.shape[:3], dtype=torch.float32)
+
+
+@_cubecl_sdpa_lse.register_fake
+def _cubecl_sdpa_lse_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    is_causal: bool,
+    scale: float,
+) -> torch.Tensor:
+    return q.new_empty(q.shape[:3], dtype=torch.float32)
+
+
+@torch.library.custom_op("cubecl::sdpa_bwd_dq", mutates_args=())
+def _cubecl_sdpa_bwd_dq(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    dout: torch.Tensor,
+    lse: torch.Tensor,
+    d_vec: torch.Tensor,
+    is_causal: bool,
+    scale: float,
+) -> torch.Tensor:
+    return torch.empty_like(q)
+
+
+@_cubecl_sdpa_bwd_dq.register_fake
+def _cubecl_sdpa_bwd_dq_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    dout: torch.Tensor,
+    lse: torch.Tensor,
+    d_vec: torch.Tensor,
+    is_causal: bool,
+    scale: float,
+) -> torch.Tensor:
+    return torch.empty_like(q)
+
+
+@torch.library.custom_op("cubecl::sdpa_bwd_dk", mutates_args=())
+def _cubecl_sdpa_bwd_dk(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    dout: torch.Tensor,
+    lse: torch.Tensor,
+    d_vec: torch.Tensor,
+    is_causal: bool,
+    scale: float,
+) -> torch.Tensor:
+    return torch.empty_like(k)
+
+
+@_cubecl_sdpa_bwd_dk.register_fake
+def _cubecl_sdpa_bwd_dk_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    dout: torch.Tensor,
+    lse: torch.Tensor,
+    d_vec: torch.Tensor,
+    is_causal: bool,
+    scale: float,
+) -> torch.Tensor:
+    return torch.empty_like(k)
+
+
+@torch.library.custom_op("cubecl::sdpa_bwd_dv", mutates_args=())
+def _cubecl_sdpa_bwd_dv(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    dout: torch.Tensor,
+    lse: torch.Tensor,
+    is_causal: bool,
+    scale: float,
+) -> torch.Tensor:
+    return torch.empty_like(k)
+
+
+@_cubecl_sdpa_bwd_dv.register_fake
+def _cubecl_sdpa_bwd_dv_fake(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    dout: torch.Tensor,
+    lse: torch.Tensor,
+    is_causal: bool,
+    scale: float,
+) -> torch.Tensor:
+    return torch.empty_like(k)
+
+
+def _sdpa_setup_context(ctx: Any, inputs: tuple[Any, ...], output: torch.Tensor) -> None:
+    q, k, v, is_causal, scale = inputs
+    ctx.save_for_backward(q, k, v, output)
+    ctx.is_causal = is_causal
+    ctx.scale = scale
+
+
+def _sdpa_backward(ctx: Any, grad_out: torch.Tensor) -> tuple[Any, ...]:
+    q, k, v, out = ctx.saved_tensors
+    dout = grad_out.contiguous()
+    lse = torch.ops.cubecl.sdpa_lse.default(q, k, ctx.is_causal, ctx.scale)
+    d_vec = (out.float() * dout.float()).sum(dim=-1).contiguous()
+    dq = torch.ops.cubecl.sdpa_bwd_dq.default(q, k, v, dout, lse, d_vec, ctx.is_causal, ctx.scale)
+    dk = torch.ops.cubecl.sdpa_bwd_dk.default(q, k, v, dout, lse, d_vec, ctx.is_causal, ctx.scale)
+    dv = torch.ops.cubecl.sdpa_bwd_dv.default(q, k, dout, lse, ctx.is_causal, ctx.scale)
+    return dq, dk, dv, None, None
+
+
+_cubecl_sdpa_fwd.register_autograd(_sdpa_backward, setup_context=_sdpa_setup_context)
+
+_SDPA_CUSTOM_OP_MAP: dict[str, tuple[str, int]] = {
+    "cubecl.sdpa_fwd.default": ("aten.sdpa_causal.default", 3),
+    "cubecl.sdpa_lse.default": ("aten.sdpa_lse.default", 2),
+    "cubecl.sdpa_bwd_dq.default": ("aten.sdpa_bwd_dq.default", 6),
+    "cubecl.sdpa_bwd_dk.default": ("aten.sdpa_bwd_dk.default", 6),
+    "cubecl.sdpa_bwd_dv.default": ("aten.sdpa_bwd_dv.default", 4),
+}
+
+
+def _rewrite_sdpa_for_training(gm: fx.GraphModule) -> None:
+    """Rewrites eligible `F.scaled_dot_product_attention` nodes to `cubecl.sdpa_fwd`."""
+    sdpa_targets = (
+        F.scaled_dot_product_attention,
+        torch._C._nn.scaled_dot_product_attention,
+    )
+    changed = False
+    for node in list(gm.graph.nodes):
+        if node.op != "call_function" or node.target not in sdpa_targets:
+            continue
+        args = node.args
+        kwargs = node.kwargs
+        if len(args) < 3:
+            continue
+        attn_mask = args[3] if len(args) > 3 else kwargs.get("attn_mask", None)
+        dropout_p = args[4] if len(args) > 4 else kwargs.get("dropout_p", 0.0)
+        is_causal = bool(args[5] if len(args) > 5 else kwargs.get("is_causal", False))
+        scale = args[6] if len(args) > 6 else kwargs.get("scale", None)
+        enable_gqa = bool(kwargs.get("enable_gqa", False))
+        if attn_mask is not None or float(dropout_p) != 0.0 or enable_gqa:
+            continue
+        q_val = args[0].meta.get("example_value")
+        k_val = args[1].meta.get("example_value")
+        v_val = args[2].meta.get("example_value")
+        if (
+            isinstance(q_val, torch.Tensor)
+            and isinstance(k_val, torch.Tensor)
+            and isinstance(v_val, torch.Tensor)
+        ):
+            if q_val.ndim != 4 or q_val.shape != k_val.shape or q_val.shape != v_val.shape:
+                continue
+            if isinstance(q_val.shape[-1], int) and q_val.shape[-1] > 128:
+                continue
+        scale_val = -1.0 if scale is None else float(scale)
+        with gm.graph.inserting_before(node):
+            q_c = gm.graph.call_method("contiguous", (args[0],))
+            k_c = gm.graph.call_method("contiguous", (args[1],))
+            v_c = gm.graph.call_method("contiguous", (args[2],))
+            new_node = gm.graph.call_function(
+                torch.ops.cubecl.sdpa_fwd.default,
+                (q_c, k_c, v_c, is_causal, scale_val),
+            )
+        node.replace_all_uses_with(new_node)
+        gm.graph.erase_node(node)
+        changed = True
+    if changed:
+        gm.recompile()
 
 # Canonical mapping between PyTorch dtypes and canonical dtype names used at the CPU<->GPU boundary.
 _TORCH_TO_CANONICAL_DTYPE: dict[torch.dtype, str] = {
@@ -448,8 +652,12 @@ class CubeCLCompiler:
             tuple[weakref.ref[torch.Tensor], int, _cubecl_torch.DeviceTensor],
         ] = {}
 
-    def _prepare_runtime_input(self, tensor: torch.Tensor) -> Any:
+    def _prepare_runtime_input(self, tensor: Any) -> Any:
         """Returns a cached GPU `DeviceTensor` for large static tensors, or a raw host payload."""
+        if not isinstance(tensor, torch.Tensor):
+            # SymInt / SymFloat scalar placeholders passed by TorchDynamo under dynamic shapes.
+            dtype = torch.int64 if isinstance(tensor, int) else torch.float32
+            tensor = torch.tensor(tensor, dtype=dtype)
         # Cache tensors >= 256 elements (covers weights, biases, embeddings, RoPE buffers)
         # while keeping tiny dynamic tensors fast without cache churn.
         if tensor.numel() >= 256:
@@ -529,6 +737,21 @@ class CubeCLCompiler:
                     raise NotImplementedError(f"Unsupported getitem on {parent!r}[{idx!r}]")
 
                 op_name = canonicalize_target(node.target)
+
+                # Lower fused FlashAttention forward & backward custom ops directly to Rust.
+                if op_name in _SDPA_CUSTOM_OP_MAP:
+                    rust_op, n_tensors = _SDPA_CUSTOM_OP_MAP[op_name]
+                    in_slots = [node_to_slot[node.args[i]] for i in range(n_tensors)]
+                    is_causal = bool(node.args[n_tensors])
+                    scale = float(node.args[n_tensors + 1])
+                    floats = [scale] if scale > 0.0 else []
+                    out_slot = next_slot
+                    next_slot += 1
+                    node_to_slot[node] = out_slot
+                    lowered_nodes.append(
+                        (rust_op, in_slots, out_slot, ([], floats, is_causal, None))
+                    )
+                    continue
 
                 # Lower fused inference FlashAttention directly to `aten.sdpa_causal.default`.
                 if op_name == "aten._scaled_dot_product_flash_attention_for_cpu.default":
@@ -750,6 +973,7 @@ class CubeCLCompiler:
         def backend(gm: fx.GraphModule, example_inputs: list[torch.Tensor]) -> Callable[..., Any]:
             if not torch.is_grad_enabled():
                 return aot_infer(gm, example_inputs)
+            _rewrite_sdpa_for_training(gm)
             with sdpa_kernel(SDPBackend.MATH):
                 return aot_train(gm, example_inputs)
 

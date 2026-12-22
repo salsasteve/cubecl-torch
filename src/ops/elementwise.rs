@@ -18,13 +18,28 @@ use crate::{
 /// Default number of `CubeCL` units (threads) per 1-D workgroup for element-wise launches.
 const ELEMENTWISE_WORKGROUP_SIZE: u32 = 256;
 
+/// Maximum workgroups per dispatch axis supported across Vulkan and WebGPU (`u16::MAX`).
+const MAX_DISPATCH_DIM: u32 = 65_535;
+
+/// Factors `total_blocks` 1-D workgroups into a portable `CubeCount` whose every axis is
+/// `<= 65_535`, avoiding Vulkan/WebGPU dispatch validation errors on large tensors.
+pub(crate) fn cube_count_1d(total_blocks: u32) -> CubeCount {
+    if total_blocks <= MAX_DISPATCH_DIM {
+        CubeCount::Static(total_blocks.max(1), 1, 1)
+    } else {
+        let y = total_blocks.div_ceil(MAX_DISPATCH_DIM);
+        let x = total_blocks.div_ceil(y);
+        CubeCount::Static(x, y, 1)
+    }
+}
+
 /// Computes a 1-D `(CubeCount, CubeDim)` launch configuration covering `numel` elements.
 ///
 /// Callers must guard against `numel == 0` before launching.
 pub(crate) fn launch_grid_1d(numel: usize) -> (CubeCount, CubeDim) {
-    let blocks = (numel as u32).div_ceil(ELEMENTWISE_WORKGROUP_SIZE);
+    let blocks = numel.div_ceil(ELEMENTWISE_WORKGROUP_SIZE as usize) as u32;
     (
-        CubeCount::Static(blocks, 1, 1),
+        cube_count_1d(blocks),
         CubeDim::new_1d(ELEMENTWISE_WORKGROUP_SIZE),
     )
 }

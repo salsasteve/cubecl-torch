@@ -1,4 +1,4 @@
-name: cubecl-torch Python Bindings CI
+name: cubecl-torch CI
 
 on:
   push:
@@ -10,9 +10,11 @@ env:
 
 jobs:
   lint-and-docs:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+      - name: Install Python dev headers for PyO3
+        run: sudo apt-get update && sudo apt-get install -y libpython3-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -29,48 +31,59 @@ jobs:
       matrix:
         include:
           - name: wgpu-wgsl
-            os: ubuntu-22.04
+            os: ubuntu-24.04
             features: wgpu
             run_tests: true
+            needs_mesa: true
           - name: wgpu-spirv
-            os: ubuntu-22.04
+            os: ubuntu-24.04
             features: wgpu-spirv
             run_tests: true
+            needs_mesa: true
           - name: cpu
-            os: ubuntu-22.04
+            os: ubuntu-24.04
             features: cpu
             run_tests: true
+            needs_mesa: false
           - name: cuda-check
-            os: ubuntu-22.04
+            os: ubuntu-24.04
             features: cuda
             run_tests: false
-          - name: hip-check
-            os: ubuntu-22.04
-            features: hip
-            run_tests: false
+            needs_mesa: false
+          # Note: `hip` is omitted from standard GitHub runners because `cubecl-hip-sys`
+          # requires ROCm SDK headers at compile time.
           - name: metal
-            os: macos-14
+            os: macos-15
             features: metal
             run_tests: true
+            needs_mesa: false
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpython3-dev ${{ matrix.needs_mesa && 'mesa-vulkan-drivers libvulkan1' || '' }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Check backend feature compilation (${{ matrix.features }})
         if: ${{ !matrix.run_tests }}
         run: cargo check --all-targets --no-default-features --features ${{ matrix.features }}
       - name: Run Rust unit tests (${{ matrix.features }})
         if: ${{ matrix.run_tests }}
+        env:
+          CARGO_PROFILE_DEV_OPT_LEVEL: 1
         run: cargo test --no-default-features --features ${{ matrix.features }}
 
   python-e2e:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
+          enable-cache: false
       - name: Install Python dependencies & build wheel
         run: |
           uv venv

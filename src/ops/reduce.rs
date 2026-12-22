@@ -8,8 +8,9 @@ use cubecl::prelude::*;
 use crate::{
     error::{CubeTorchError, Result},
     ops::{
-        OpAttrs, OpKernel, OpRegistry, elementwise::launch_grid_1d, normalize_dim, validate_arity,
-        validate_contiguous, validate_f32_contiguous,
+        OpAttrs, OpKernel, OpRegistry,
+        elementwise::{cube_count_1d, launch_grid_1d},
+        normalize_dim, validate_arity, validate_contiguous, validate_f32_contiguous,
     },
     runtime::ComputeRuntime,
     tensor::{CubeTensor, DType, TensorStorage},
@@ -114,9 +115,12 @@ fn cumsum_axis_f32_kernel(
 #[cube(launch_unchecked)]
 fn rms_norm_last_dim_f32_kernel(input: &[f32], out: &mut [f32], cols: u32, eps: f32) {
     let mut partial = Shared::<[f32]>::new_slice(64usize);
-    let row = CUBE_POS_X;
+    let row = CUBE_POS as u32;
     let tid = UNIT_POS_X;
     let base = row * cols;
+    if (base as usize) >= input.len() {
+        terminate!();
+    }
 
     let mut local_sum = 0.0f32;
     let mut c = tid;
@@ -490,7 +494,7 @@ impl OpKernel for RmsNormKernel {
             return Ok(out);
         }
         let rows = input.numel() / cols;
-        let cube_count = CubeCount::Static(rows as u32, 1, 1);
+        let cube_count = cube_count_1d(rows as u32);
         let cube_dim = CubeDim::new_1d(64);
         unsafe {
             rms_norm_last_dim_f32_kernel::launch_unchecked(

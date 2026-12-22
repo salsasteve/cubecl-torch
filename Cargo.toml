@@ -30,14 +30,16 @@ extension-module = ["pyo3/extension-module"]
 # Portable CubeCL runtime backends.
 wgpu = ["cubecl/wgpu"]
 wgpu-spirv = ["wgpu", "cubecl/wgpu-spirv"]
-cpu = ["cubecl/cpu"]
-cuda = ["cubecl/cuda"]
-hip = ["cubecl/hip"]
+cpu = ["cubecl/cpu", "dep:llvm-sys"]
+cuda = ["cubecl/cuda", "dep:llvm-sys"]
+hip = ["cubecl/hip", "dep:llvm-sys"]
 metal = ["cubecl/metal"]
 
 [dependencies]
 bytemuck = "1.16.1"
 cubecl = { git = "https://github.com/tracel-ai/cubecl.git", rev = "77de845e04296b99bc6f560c10af8095b5bdd02e", default-features = true }
 half = { version = "2.5", default-features = false, features = ["alloc", "num-traits", "serde"] }
+# Workaround: llvm-sys 231.0.6 breaks pliron-llvm 0.20.0 under `disable-alltargets-init`.
+llvm-sys = { version = "=231.0.1", optional = true }
 pyo3 = { version = "0.24", features = ["abi3-py310"] }
 thiserror = "2"

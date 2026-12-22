@@ -494,3 +494,32 @@ def test_soak_600_steps_train_and_infer_flat_memory() -> None:
     growth_mb = (mem_end - mem_start) / (1024 * 1024)
     assert growth_mb < 16.0, f"Host memory grew by {growth_mb:.2f} MB over 600 steps"
     assert len(torch_cubecl._DEFAULT_COMPILER._device_cache) <= 512
+
+
+def test_flash_sdpa_training_backward_matches_cpu() -> None:
+    """Verifies fused O(1)-VRAM FlashAttention backward (dQ, dK, dV) matches PyTorch eager."""
+    torch.manual_seed(42)
+    for is_causal in (True, False):
+        q_ref = torch.randn(2, 3, 16, 32, requires_grad=True)
+        k_ref = torch.randn(2, 3, 16, 32, requires_grad=True)
+        v_ref = torch.randn(2, 3, 16, 32, requires_grad=True)
+        grad_out = torch.randn(2, 3, 16, 32)
+
+        q_c = q_ref.detach().clone().requires_grad_(True)
+        k_c = k_ref.detach().clone().requires_grad_(True)
+        v_c = v_ref.detach().clone().requires_grad_(True)
+
+        def fn(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+            return torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
+
+        compiled = torch.compile(fn, backend="cubecl")
+        out_ref = fn(q_ref, k_ref, v_ref)
+        out_ref.backward(grad_out)
+
+        out_c = compiled(q_c, k_c, v_c)
+        out_c.backward(grad_out)
+
+        torch.testing.assert_close(out_c, out_ref, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(q_c.grad, q_ref.grad, rtol=2e-3, atol=2e-3)
+        torch.testing.assert_close(k_c.grad, k_ref.grad, rtol=2e-3, atol=2e-3)
+        torch.testing.assert_close(v_c.grad, v_ref.grad, rtol=2e-3, atol=2e-3)
