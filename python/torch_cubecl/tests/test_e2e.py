@@ -523,3 +523,36 @@ def test_flash_sdpa_training_backward_matches_cpu() -> None:
         torch.testing.assert_close(q_c.grad, q_ref.grad, rtol=2e-3, atol=2e-3)
         torch.testing.assert_close(k_c.grad, k_ref.grad, rtol=2e-3, atol=2e-3)
         torch.testing.assert_close(v_c.grad, v_ref.grad, rtol=2e-3, atol=2e-3)
+
+
+def test_dynamic_symbolic_shapes_variable_sequence_lengths() -> None:
+    """Verifies `dynamic=True` symbolic-shape lowering across variable sequence lengths."""
+    torch.manual_seed(7)
+
+    class TinyDynamicBlock(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.qkv = torch.nn.Linear(32, 96, bias=False)
+            self.proj = torch.nn.Linear(32, 32, bias=False)
+            self.register_buffer("bias_table", torch.randn(1, 64, 32))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            b, t, c = x.shape
+            h = torch.nn.functional.rms_norm(x + self.bias_table[:, :t, :], (c,))
+            q, k, v = self.qkv(h).split(32, dim=-1)
+            q = q.view(b, t, 2, 16).transpose(1, 2)
+            k = k.view(b, t, 2, 16).transpose(1, 2)
+            v = v.view(b, t, 2, 16).transpose(1, 2)
+            out = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
+            return self.proj(out.transpose(1, 2).contiguous().view(b, t, c))
+
+    model = TinyDynamicBlock().eval()
+    compiled = torch.compile(model, backend="cubecl", dynamic=True)
+
+    with torch.no_grad():
+        for t in (5, 11, 23, 37):
+            x = torch.randn(1, t, 32)
+            ref = model(x)
+            got = compiled(x)
+            assert got.shape == ref.shape
+            torch.testing.assert_close(got, ref, rtol=1e-3, atol=1e-3)

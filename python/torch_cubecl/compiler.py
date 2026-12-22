@@ -330,10 +330,26 @@ def canonicalize_target(target: Any) -> str:
     raise NotImplementedError(f"Unsupported FX target: {target!r}")
 
 
-def _clamp_slice_int(value: Any, default: int) -> int:
+def _is_sym_val(val: Any) -> bool:
+    return isinstance(val, (torch.SymInt, torch.SymFloat, torch.SymBool, int, float, bool))
+
+
+def _resolve_val(value: Any, sym_env: dict[fx.Node, Any]) -> Any:
+    return sym_env[value] if isinstance(value, fx.Node) else value
+
+
+def _resolve_int(value: Any, sym_env: dict[fx.Node, Any]) -> int:
+    return int(_resolve_val(value, sym_env))
+
+
+def _resolve_float(value: Any, sym_env: dict[fx.Node, Any]) -> float:
+    return float(_resolve_val(value, sym_env))
+
+
+def _clamp_slice_int(value: Any, default: int, sym_env: dict[fx.Node, Any]) -> int:
     if value is None:
         return default
-    v = int(value)
+    v = _resolve_int(value, sym_env)
     if v > _MAX_SLICE_BOUND:
         return _MAX_SLICE_BOUND
     if v < -_MAX_SLICE_BOUND:
@@ -341,8 +357,12 @@ def _clamp_slice_int(value: Any, default: int) -> int:
     return v
 
 
-def _lower_op_args(op_name: str, node: fx.Node) -> tuple[list[fx.Node], OpAttrsTuple]:
-    """Extracts ordered tensor inputs and static `OpAttrsTuple` for an FX `call_function` node."""
+def _lower_op_args(
+    op_name: str,
+    node: fx.Node,
+    sym_env: dict[fx.Node, Any],
+) -> tuple[list[fx.Node], OpAttrsTuple]:
+    """Extracts ordered tensor inputs and concrete `OpAttrsTuple` for an FX `call_function` node."""
     args = node.args
     kwargs = node.kwargs
 
@@ -388,7 +408,7 @@ def _lower_op_args(op_name: str, node: fx.Node) -> tuple[list[fx.Node], OpAttrsT
         "aten.gt.Scalar",
         "aten.ge.Scalar",
     ):
-        scalar = args[1]
+        scalar = _resolve_val(args[1], sym_env)
         int_list = [int(scalar)] if isinstance(scalar, (int, bool)) else []
         return ([args[0]], (int_list, [float(scalar)], False, None))
 
@@ -397,8 +417,8 @@ def _lower_op_args(op_name: str, node: fx.Node) -> tuple[list[fx.Node], OpAttrsT
         max_v = args[2] if len(args) > 2 else kwargs.get("max", None)
         ints = [int(min_v is not None), int(max_v is not None)]
         floats = [
-            float(min_v) if min_v is not None else 0.0,
-            float(max_v) if max_v is not None else 0.0,
+            _resolve_float(min_v, sym_env) if min_v is not None else 0.0,
+            _resolve_float(max_v, sym_env) if max_v is not None else 0.0,
         ]
         return ([args[0]], (ints, floats, False, None))
 
@@ -408,67 +428,67 @@ def _lower_op_args(op_name: str, node: fx.Node) -> tuple[list[fx.Node], OpAttrsT
 
     # --- Tensor creation ops ---
     if op_name == "aten.full.default":
-        shape = [int(d) for d in args[0]]
-        fill_value = float(args[1])
+        shape = [_resolve_int(d, sym_env) for d in args[0]]
+        fill_value = _resolve_float(args[1], sym_env)
         dtype_name = _dtype_to_name(kwargs.get("dtype", None))
         return ([], (shape, [fill_value], False, dtype_name))
 
     if op_name == "aten.full_like.default":
-        fill_value = float(args[1])
+        fill_value = _resolve_float(args[1], sym_env)
         dtype_name = _dtype_to_name(kwargs.get("dtype", None))
         return ([args[0]], ([], [fill_value], False, dtype_name))
 
     if op_name == "aten.scalar_tensor.default":
-        val = float(args[0])
+        val = _resolve_float(args[0], sym_env)
         dtype_name = _dtype_to_name(kwargs.get("dtype", None))
         return ([], ([], [val], False, dtype_name))
 
     if op_name == "aten.arange.start_step":
-        start = float(args[0])
-        end = float(args[1])
-        step = float(args[2]) if len(args) > 2 else 1.0
+        start = _resolve_float(args[0], sym_env)
+        end = _resolve_float(args[1], sym_env)
+        step = _resolve_float(args[2], sym_env) if len(args) > 2 else 1.0
         dtype_name = _dtype_to_name(kwargs.get("dtype", torch.int64))
         return ([], ([], [start, end, step], False, dtype_name))
 
     # --- Shape / view / slicing / concat / pad ops ---
     if op_name in ("aten.view.default", "aten.permute.default", "aten.expand.default", "aten.flip.default"):
-        dims = [int(d) for d in args[1]]
+        dims = [_resolve_int(d, sym_env) for d in args[1]]
         return ([args[0]], (dims, [], False, None))
 
     if op_name == "aten.unsqueeze.default":
-        return ([args[0]], ([int(args[1])], [], False, None))
+        return ([args[0]], ([_resolve_int(args[1], sym_env)], [], False, None))
 
     if op_name == "aten.squeeze.dims":
         if len(args) == 1:
             dims: list[int] = []
         elif isinstance(args[1], (list, tuple)):
-            dims = [int(d) for d in args[1]]
+            dims = [_resolve_int(d, sym_env) for d in args[1]]
         else:
-            dims = [int(args[1])]
+            dims = [_resolve_int(args[1], sym_env)]
         return ([args[0]], (dims, [], False, None))
 
     if op_name == "aten.slice.Tensor":
-        dim = int(args[1]) if len(args) > 1 else 0
-        start = _clamp_slice_int(args[2] if len(args) > 2 else 0, 0)
-        end = _clamp_slice_int(args[3] if len(args) > 3 else None, _MAX_SLICE_BOUND)
-        step = int(args[4]) if len(args) > 4 else 1
+        dim = _resolve_int(args[1], sym_env) if len(args) > 1 else 0
+        start = _clamp_slice_int(args[2] if len(args) > 2 else 0, 0, sym_env)
+        end = _clamp_slice_int(args[3] if len(args) > 3 else None, _MAX_SLICE_BOUND, sym_env)
+        step = _resolve_int(args[4], sym_env) if len(args) > 4 else 1
         return ([args[0]], ([dim, start, end, step], [], False, None))
 
     if op_name == "aten.slice_scatter.default":
-        dim = int(args[2]) if len(args) > 2 else 0
-        start = _clamp_slice_int(args[3] if len(args) > 3 else 0, 0)
-        end = _clamp_slice_int(args[4] if len(args) > 4 else None, _MAX_SLICE_BOUND)
-        step = int(args[5]) if len(args) > 5 else 1
+        dim = _resolve_int(args[2], sym_env) if len(args) > 2 else 0
+        start = _clamp_slice_int(args[3] if len(args) > 3 else 0, 0, sym_env)
+        end = _clamp_slice_int(args[4] if len(args) > 4 else None, _MAX_SLICE_BOUND, sym_env)
+        step = _resolve_int(args[5], sym_env) if len(args) > 5 else 1
         return ([args[0], args[1]], ([dim, start, end, step], [], False, None))
 
     if op_name == "aten.cat.default":
         tensors = list(args[0])
-        dim = int(args[1]) if len(args) > 1 else 0
+        dim = _resolve_int(args[1], sym_env) if len(args) > 1 else 0
         return (tensors, ([dim], [], False, None))
 
     if op_name == "aten.constant_pad_nd.default":
-        pad = [int(p) for p in args[1]]
-        val = float(args[2]) if len(args) > 2 else 0.0
+        pad = [_resolve_int(p, sym_env) for p in args[1]]
+        val = _resolve_float(args[2], sym_env) if len(args) > 2 else 0.0
         return ([args[0]], (pad, [val], False, None))
 
     # --- Reduction ops ---
@@ -689,16 +709,15 @@ class CubeCLCompiler:
             self._engine = _cubecl_torch.CubeEngine(self._backend)
         return self._engine
 
-    def compile_fx(
+    def _lower_plan(
         self,
         gm: fx.GraphModule,
-        example_inputs: list[torch.Tensor],
-    ) -> Callable[..., Any]:
-        """Lowers an ATen FX `GraphModule` into a Rust `CompiledPlan` callable."""
-        del example_inputs
-
-        rms_fused_map, rms_skip_nodes = _find_rms_norm_fusions(gm)
-
+        rms_fused_map: dict[fx.Node, tuple[fx.Node, float]],
+        rms_skip_nodes: set[fx.Node],
+        sym_nodes: set[fx.Node],
+        sym_env: dict[fx.Node, Any],
+    ) -> tuple[Any, list[int | None], bool]:
+        """Lowers `gm` with concrete `sym_env` values into a Rust `CompiledPlan`."""
         node_to_slot: dict[fx.Node, int] = {}
         tuple_node_to_slots: dict[fx.Node, list[int]] = {}
         # Track single-use 2-D transposes (`permute(w, [1, 0])` or `t(w)`) so `mm(x, w.T)`
@@ -712,7 +731,7 @@ class CubeCLCompiler:
         returns_single = False
 
         for node in gm.graph.nodes:
-            if node in rms_skip_nodes:
+            if node in rms_skip_nodes or node in sym_nodes:
                 continue
             if node.op == "placeholder":
                 node_to_slot[node] = next_slot
@@ -732,7 +751,7 @@ class CubeCLCompiler:
                 if node.target is operator.getitem:
                     parent, idx = node.args
                     if parent in tuple_node_to_slots:
-                        node_to_slot[node] = tuple_node_to_slots[parent][int(idx)]
+                        node_to_slot[node] = tuple_node_to_slots[parent][_resolve_int(idx, sym_env)]
                         continue
                     raise NotImplementedError(f"Unsupported getitem on {parent!r}[{idx!r}]")
 
@@ -743,7 +762,7 @@ class CubeCLCompiler:
                     rust_op, n_tensors = _SDPA_CUSTOM_OP_MAP[op_name]
                     in_slots = [node_to_slot[node.args[i]] for i in range(n_tensors)]
                     is_causal = bool(node.args[n_tensors])
-                    scale = float(node.args[n_tensors + 1])
+                    scale = _resolve_float(node.args[n_tensors + 1], sym_env)
                     floats = [scale] if scale > 0.0 else []
                     out_slot = next_slot
                     next_slot += 1
@@ -760,7 +779,7 @@ class CubeCLCompiler:
                     v_slot = node_to_slot[node.args[2]]
                     is_causal = bool(node.args[4]) if len(node.args) > 4 else False
                     scale = node.kwargs.get("scale", None)
-                    floats = [float(scale)] if scale is not None else []
+                    floats = [_resolve_float(scale, sym_env)] if scale is not None else []
                     out_slot = next_slot
                     next_slot += 1
                     lowered_nodes.append(
@@ -792,8 +811,8 @@ class CubeCLCompiler:
                     continue
                 if op_name == "aten.split_with_sizes.default":
                     src_slot = node_to_slot[node.args[0]]
-                    sizes = [int(s) for s in node.args[1]]
-                    dim = int(node.args[2]) if len(node.args) > 2 else 0
+                    sizes = [_resolve_int(s, sym_env) for s in node.args[1]]
+                    dim = _resolve_int(node.args[2], sym_env) if len(node.args) > 2 else 0
                     part_slots: list[int] = []
                     offset = 0
                     for sz in sizes:
@@ -819,7 +838,7 @@ class CubeCLCompiler:
                     node_to_slot[node] = node_to_slot[node.args[0]]
                     continue
 
-                # Promote mixed (Tensor, scalar) or (scalar, Tensor) calls on `.Tensor` ops.
+                # Promote mixed (Tensor, scalar/SymInt) or (scalar/SymInt, Tensor) calls on `.Tensor` ops.
                 if (
                     op_name
                     in (
@@ -831,21 +850,25 @@ class CubeCLCompiler:
                     and len(node.args) == 2
                 ):
                     a0, a1 = node.args
-                    if isinstance(a0, fx.Node) and not isinstance(a1, fx.Node):
+                    a0_is_tensor = isinstance(a0, fx.Node) and a0 not in sym_nodes
+                    a1_is_tensor = isinstance(a1, fx.Node) and a1 not in sym_nodes
+                    if a0_is_tensor and not a1_is_tensor:
+                        scalar_val = _resolve_val(a1, sym_env)
                         scalar_op = op_name.replace(".Tensor", ".Scalar")
-                        int_list = [int(a1)] if isinstance(a1, (int, bool)) else []
+                        int_list = [int(scalar_val)] if isinstance(scalar_val, (int, bool)) else []
                         out_slot = next_slot
                         next_slot += 1
                         node_to_slot[node] = out_slot
                         lowered_nodes.append(
-                            (scalar_op, [node_to_slot[a0]], out_slot, (int_list, [float(a1)], False, None))
+                            (scalar_op, [node_to_slot[a0]], out_slot, (int_list, [float(scalar_val)], False, None))
                         )
                         continue
-                    if not isinstance(a0, fx.Node) and isinstance(a1, fx.Node):
+                    if not a0_is_tensor and a1_is_tensor:
+                        scalar_val = _resolve_val(a0, sym_env)
                         scalar_slot = next_slot
                         next_slot += 1
                         lowered_nodes.append(
-                            ("aten.scalar_tensor.default", [], scalar_slot, ([], [float(a0)], False, "float32"))
+                            ("aten.scalar_tensor.default", [], scalar_slot, ([], [float(scalar_val)], False, "float32"))
                         )
                         out_slot = next_slot
                         next_slot += 1
@@ -858,8 +881,8 @@ class CubeCLCompiler:
                 # Lower `aten.select.int(x, dim, idx)` -> `slice(dim, idx, idx+1, 1)` + `squeeze(dim)`.
                 if op_name == "aten.select.int":
                     src_slot = node_to_slot[node.args[0]]
-                    dim = int(node.args[1])
-                    idx = int(node.args[2])
+                    dim = _resolve_int(node.args[1], sym_env)
+                    idx = _resolve_int(node.args[2], sym_env)
                     end = _MAX_SLICE_BOUND if idx == -1 else idx + 1
                     sliced_slot = next_slot
                     next_slot += 1
@@ -878,8 +901,8 @@ class CubeCLCompiler:
                 if op_name == "aten.select_scatter.default":
                     base_slot = node_to_slot[node.args[0]]
                     src_slot = node_to_slot[node.args[1]]
-                    dim = int(node.args[2])
-                    idx = int(node.args[3])
+                    dim = _resolve_int(node.args[2], sym_env)
+                    idx = _resolve_int(node.args[3], sym_env)
                     end = _MAX_SLICE_BOUND if idx == -1 else idx + 1
                     unsq_slot = next_slot
                     next_slot += 1
@@ -905,7 +928,7 @@ class CubeCLCompiler:
                         f"Supported ops: {sorted(self._supported_ops)}"
                     )
 
-                tensor_args, attrs = _lower_op_args(op_name, node)
+                tensor_args, attrs = _lower_op_args(op_name, node, sym_env)
                 input_slots = [node_to_slot[arg] for arg in tensor_args]
                 out_slot = next_slot
                 next_slot += 1
@@ -943,9 +966,108 @@ class CubeCLCompiler:
             lowered_nodes,
             output_slots,
         )
+        return compiled_plan, output_layout, returns_single
 
-        def execute(*args: torch.Tensor) -> Any:
-            prepared = [self._prepare_runtime_input(arg) for arg in args]
+    def compile_fx(
+        self,
+        gm: fx.GraphModule,
+        example_inputs: list[torch.Tensor],
+    ) -> Callable[..., Any]:
+        """Lowers an ATen FX `GraphModule` into a Rust `CompiledPlan` callable.
+
+        Supports both static graphs (single plan compiled up front) and `dynamic=True`
+        symbolic-shape graphs (SymInt expressions evaluated at runtime with per-shape plan
+        caching and zero TorchDynamo recompiles).
+        """
+        rms_fused_map, rms_skip_nodes = _find_rms_norm_fusions(gm)
+
+        # Identify symbolic scalar placeholders and SymInt/SymFloat expression nodes.
+        placeholder_index: dict[fx.Node, int] = {}
+        sym_nodes: set[fx.Node] = set()
+        sym_eval_steps: list[tuple[str, fx.Node, Any]] = []
+        tensor_arg_indices: list[int] = []
+        p_idx = 0
+        for node in gm.graph.nodes:
+            if node.op == "placeholder":
+                placeholder_index[node] = p_idx
+                ex_val = example_inputs[p_idx] if p_idx < len(example_inputs) else None
+                meta_val = node.meta.get("val", node.meta.get("example_value"))
+                if _is_sym_val(ex_val) or _is_sym_val(meta_val):
+                    sym_nodes.add(node)
+                    sym_eval_steps.append(("placeholder", node, p_idx))
+                else:
+                    tensor_arg_indices.append(p_idx)
+                p_idx += 1
+            elif node.op == "call_function":
+                meta_val = node.meta.get("val", node.meta.get("example_value"))
+                if node.target is torch.ops.aten.sym_size.int:
+                    sym_nodes.add(node)
+                    sym_eval_steps.append(
+                        ("sym_size", node, (placeholder_index[node.args[0]], int(node.args[1])))
+                    )
+                elif node.target is torch.ops.aten.sym_numel.default:
+                    sym_nodes.add(node)
+                    sym_eval_steps.append(("sym_numel", node, placeholder_index[node.args[0]]))
+                elif _is_sym_val(meta_val) or (
+                    sym_nodes
+                    and node.args
+                    and all(
+                        (isinstance(a, fx.Node) and a in sym_nodes)
+                        or isinstance(a, (int, float, bool))
+                        for a in node.args
+                    )
+                    and not isinstance(node.target, torch._ops.OpOverload)
+                ):
+                    sym_nodes.add(node)
+                    sym_eval_steps.append(("call", node, (node.target, node.args)))
+
+        # Fast path: purely static graph — lower once at compile time.
+        if not sym_nodes:
+            compiled_plan, output_layout, returns_single = self._lower_plan(
+                gm, rms_fused_map, rms_skip_nodes, sym_nodes, {}
+            )
+
+            def execute_static(*args: torch.Tensor) -> Any:
+                prepared = [self._prepare_runtime_input(arg) for arg in args]
+                raw_outputs = compiled_plan.run_cached(prepared)
+                tensors = [
+                    _payload_to_tensor(raw_bytes, shape, dtype_name)
+                    for raw_bytes, shape, dtype_name in raw_outputs
+                ]
+                if returns_single:
+                    return tensors[0]
+                return tuple(None if idx is None else tensors[idx] for idx in output_layout)
+
+            return make_boxed_func(execute_static)
+
+        # Dynamic symbolic-shape path: resolve SymInts at runtime and cache per-shape plans.
+        sym_order = [step[1] for step in sym_eval_steps]
+        plan_cache: dict[tuple[Any, ...], tuple[Any, list[int | None], bool]] = {}
+
+        def execute_dynamic(*args: Any) -> Any:
+            sym_env: dict[fx.Node, Any] = {}
+            for kind, snode, spec in sym_eval_steps:
+                if kind == "placeholder":
+                    sym_env[snode] = args[spec]
+                elif kind == "sym_size":
+                    t_idx, dim = spec
+                    sym_env[snode] = args[t_idx].shape[dim]
+                elif kind == "sym_numel":
+                    sym_env[snode] = args[spec].numel()
+                else:
+                    fn, fn_args = spec
+                    sym_env[snode] = fn(*(_resolve_val(a, sym_env) for a in fn_args))
+
+            sym_key = tuple(sym_env[n] for n in sym_order)
+            cached = plan_cache.get(sym_key)
+            if cached is None:
+                if len(plan_cache) >= 256:
+                    plan_cache.clear()
+                cached = self._lower_plan(gm, rms_fused_map, rms_skip_nodes, sym_nodes, sym_env)
+                plan_cache[sym_key] = cached
+            compiled_plan, output_layout, returns_single = cached
+
+            prepared = [self._prepare_runtime_input(args[i]) for i in tensor_arg_indices]
             raw_outputs = compiled_plan.run_cached(prepared)
             tensors = [
                 _payload_to_tensor(raw_bytes, shape, dtype_name)
@@ -955,7 +1077,7 @@ class CubeCLCompiler:
                 return tensors[0]
             return tuple(None if idx is None else tensors[idx] for idx in output_layout)
 
-        return make_boxed_func(execute)
+        return make_boxed_func(execute_dynamic)
 
     def make_dynamo_backend(self) -> Callable[..., Any]:
         """Wraps `compile_fx` with AOTAutograd and core ATen decompositions."""
