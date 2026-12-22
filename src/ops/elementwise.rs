@@ -4,7 +4,7 @@
 use std::marker::PhantomData;
 
 use cubecl::prelude::*;
-use half::{bf16, f16};
+use half::f16;
 
 use crate::{
     error::{CubeTorchError, Result},
@@ -610,25 +610,30 @@ fn where_u32_broadcast_kernel(
     }
 }
 
-/// Rounds device `f32` values to the requested half-precision format and back.
+/// Rounds device `f32` values through real F16 storage and back.
 #[cube(launch_unchecked)]
-fn cast_float_round_kernel(input: &[f32], out: &mut [f32], #[comptime] bf16_target: bool) {
-    let mut f16_values = Shared::<[f16]>::new_slice(256usize);
-    let mut bf16_values = Shared::<[bf16]>::new_slice(256usize);
+fn cast_f16_round_kernel(input: &[f32], out: &mut [f32]) {
+    let mut values = Shared::<[f16]>::new_slice(256usize);
     if ABSOLUTE_POS < out.len() {
-        let value = input[ABSOLUTE_POS];
-        if bf16_target {
-            bf16_values[UNIT_POS as usize] = bf16::cast_from(value);
-        } else {
-            f16_values[UNIT_POS as usize] = f16::cast_from(value);
-        }
+        values[UNIT_POS as usize] = f16::cast_from(input[ABSOLUTE_POS]);
     }
     sync_cube();
     if ABSOLUTE_POS < out.len() {
-        out[ABSOLUTE_POS] = if bf16_target {
-            f32::cast_from(bf16_values[UNIT_POS as usize])
+        out[ABSOLUTE_POS] = f32::cast_from(values[UNIT_POS as usize]);
+    }
+}
+
+/// Rounds device `f32` values to BF16 precision with integer bit operations.
+#[cube(launch_unchecked)]
+fn cast_bf16_round_kernel(input: &[f32], out: &mut [f32]) {
+    if ABSOLUTE_POS < out.len() {
+        let value = input[ABSOLUTE_POS];
+        let bits = value.to_bits();
+        let rounded = (bits + 0x7fffu32 + ((bits >> 16u32) & 1u32)) & 0xffff0000u32;
+        out[ABSOLUTE_POS] = if value.is_nan() {
+            value
         } else {
-            f32::cast_from(f16_values[UNIT_POS as usize])
+            f32::from_bits(rounded)
         };
     }
 }
@@ -1502,14 +1507,23 @@ impl OpKernel for ToCopyKernel {
         let (cube_count, cube_dim) = launch_grid_1d(out.numel());
         match (input.dtype(), target) {
             (DType::F32 | DType::F16 | DType::BF16, DType::F16 | DType::BF16) => unsafe {
-                cast_float_round_kernel::launch_unchecked(
-                    runtime.client(),
-                    cube_count,
-                    cube_dim,
-                    BufferArg::from_raw_parts(input.handle().clone(), input.numel()),
-                    BufferArg::from_raw_parts(out.handle().clone(), out.numel()),
-                    target == DType::BF16,
-                );
+                if target == DType::BF16 {
+                    cast_bf16_round_kernel::launch_unchecked(
+                        runtime.client(),
+                        cube_count,
+                        cube_dim,
+                        BufferArg::from_raw_parts(input.handle().clone(), input.numel()),
+                        BufferArg::from_raw_parts(out.handle().clone(), out.numel()),
+                    );
+                } else {
+                    cast_f16_round_kernel::launch_unchecked(
+                        runtime.client(),
+                        cube_count,
+                        cube_dim,
+                        BufferArg::from_raw_parts(input.handle().clone(), input.numel()),
+                        BufferArg::from_raw_parts(out.handle().clone(), out.numel()),
+                    );
+                }
             },
             (DType::F32 | DType::F16 | DType::BF16, DType::I32 | DType::I64) => unsafe {
                 cast_f32_to_i32_kernel::launch_unchecked(
@@ -1806,6 +1820,32 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rounded.to_f32_vec(&rt).unwrap(), vec![1.0]);
+
+        let as_bf16 = reg
+            .get("aten._to_copy.default")
+            .unwrap()
+            .execute(
+                &rt,
+                &[&precise],
+                &OpAttrs {
+                    dtype: Some(DType::BF16),
+                    ..OpAttrs::default()
+                },
+            )
+            .unwrap();
+        let rounded_bf16 = reg
+            .get("aten._to_copy.default")
+            .unwrap()
+            .execute(
+                &rt,
+                &[&as_bf16],
+                &OpAttrs {
+                    dtype: Some(DType::F32),
+                    ..OpAttrs::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(rounded_bf16.to_f32_vec(&rt).unwrap(), vec![1.0]);
 
         let remainder = reg
             .get("aten.fmod.Scalar")
