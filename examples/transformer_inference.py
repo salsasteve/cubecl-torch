@@ -18,7 +18,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-import torch_cubecl
+import cubecl_torch
 
 
 class CausalTransformerLM(nn.Module):
@@ -92,7 +92,7 @@ def main() -> None:
     compiled = torch.compile(model, backend="cubecl", dynamic=False, fullgraph=True)
 
     print(
-        f"CubeCL backend: {torch_cubecl.active_backend_name('auto')} | "
+        f"CubeCL backend: {cubecl_torch.active_backend_name('auto')} | "
         f"CausalTransformerLM ({n_params:,} params, bfloat16)"
     )
 

@@ -40,7 +40,7 @@ uv run --no-sync maturin develop --uv --release --no-default-features --features
 
 ```python
 import torch
-import torch_cubecl  # registers the "cubecl" torch.compile backend
+import cubecl_torch  # registers the "cubecl" torch.compile backend
 
 model = torch.nn.Sequential(
     torch.nn.Linear(128, 256),

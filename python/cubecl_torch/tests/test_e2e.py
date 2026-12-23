@@ -11,12 +11,12 @@ import pytest
 import torch
 import torch.nn as nn
 
-import torch_cubecl
+import cubecl_torch
 
 
 def test_backend_metadata_and_device_discovery() -> None:
     """Verifies compiled backend metadata and single-source-of-truth op discovery."""
-    ops = torch_cubecl.supported_ops()
+    ops = cubecl_torch.supported_ops()
     assert "aten.add.Tensor" in ops
     assert "aten.sub.Tensor" in ops
     assert "aten.mul.Tensor" in ops
@@ -25,10 +25,10 @@ def test_backend_metadata_and_device_discovery() -> None:
     assert "aten.addmm.default" in ops
     assert "aten.t.default" in ops
 
-    backends = torch_cubecl.compiled_backends()
+    backends = cubecl_torch.compiled_backends()
     assert len(backends) >= 1
 
-    name = torch_cubecl.active_backend_name("auto")
+    name = cubecl_torch.active_backend_name("auto")
     assert isinstance(name, str) and len(name) > 0
 
 
@@ -401,7 +401,7 @@ def test_soak_repeated_training_steps_no_cache_leak() -> None:
         losses.append(float(loss.item()))
 
     assert losses[-1] < losses[0] * 0.2, f"Expected strong convergence: {losses[0]} -> {losses[-1]}"
-    assert len(torch_cubecl._DEFAULT_COMPILER._device_cache) <= 512
+    assert len(cubecl_torch._DEFAULT_COMPILER._device_cache) <= 512
 
 
 def test_torch_autograd_gradcheck_key_ops() -> None:
@@ -493,7 +493,7 @@ def test_soak_600_steps_train_and_infer_flat_memory() -> None:
 
     growth_mb = (mem_end - mem_start) / (1024 * 1024)
     assert growth_mb < 16.0, f"Host memory grew by {growth_mb:.2f} MB over 600 steps"
-    assert len(torch_cubecl._DEFAULT_COMPILER._device_cache) <= 512
+    assert len(cubecl_torch._DEFAULT_COMPILER._device_cache) <= 512
 
 
 def test_flash_sdpa_training_backward_matches_cpu() -> None:

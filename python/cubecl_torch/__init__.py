@@ -1,4 +1,4 @@
-"""Public Python API and TorchDynamo backend registration for `torch_cubecl`.
+"""Public Python API and TorchDynamo backend registration for `cubecl_torch`.
 
 This module exists to expose the `cubecl` backend for `torch.compile(model, backend="cubecl")`
 and provide thin inspection helpers backed directly by the Rust `_cubecl_torch` extension.
@@ -10,8 +10,8 @@ from typing import Any, Callable
 
 import torch
 
-from torch_cubecl import _cubecl_torch
-from torch_cubecl.compiler import CubeCLCompiler
+from cubecl_torch import _cubecl_torch
+from cubecl_torch.compiler import CubeCLCompiler
 
 # Process-wide default compiler targeting the best available CubeCL backend (`"auto"`).
 _DEFAULT_COMPILER = CubeCLCompiler(backend="auto")

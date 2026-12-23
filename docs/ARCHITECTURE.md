@@ -16,7 +16,7 @@
 
 ```mermaid
 flowchart LR
-    A["PyTorch Model / Function\ntorch.compile(fn, backend='cubecl')"] --> B["TorchDynamo + AOTAutograd\n+ Core ATen Decompositions\n(python/torch_cubecl/compiler.py)"]
+    A["PyTorch Model / Function\ntorch.compile(fn, backend='cubecl')"] --> B["TorchDynamo + AOTAutograd\n+ Core ATen Decompositions\n(python/cubecl_torch/compiler.py)"]
     B --> C["FX ATen Graph\n(Forward & Backward)"]
     C --> D["Peephole Fusion & SSA Lowering\n(mm_nt, rms_norm, sdpa_causal)\nqueries _cubecl_torch.supported_ops()"]
     D --> E["PyO3 FFI Boundary\n(src/lib.rs: CubeEngine / DeviceTensor / CompiledPlan)"]
@@ -63,8 +63,8 @@ flowchart LR
 | `src/ops/indexing.rs` | `embedding`, `gather`, `scatter.value`, `index_select`, `index.Tensor`, race-free `index_put` | Zero `PyO3`, zero float atomics required |
 | `src/executor.rs` | `GraphPlan`, `GraphExecutor` trait, `DefaultGraphExecutor` + optional `CUBECL_TORCH_PROFILE=1` | Depends on `ComputeRuntime` & `OpRegistry` |
 | `src/lib.rs` | Crate root, `#![deny(missing_docs)]`, `PyO3` FFI (`CubeEngine`, `DeviceTensor`, `CompiledPlan`) | Sole owner of `PyO3` types & `PyErr` mapping |
-| `python/torch_cubecl/compiler.py` | AOTAutograd decompositions, peephole fusion (`mm_nt`, `rms_norm`, `sdpa_causal`), `DeviceTensor` cache | Queries Rust `supported_ops()` dynamically |
-| `python/torch_cubecl/__init__.py` | Public API & `@torch._dynamo.register_backend("cubecl")` | Thin façade over `compiler.py` & `_cubecl_torch` |
+| `python/cubecl_torch/compiler.py` | AOTAutograd decompositions, peephole fusion (`mm_nt`, `rms_norm`, `sdpa_causal`), `DeviceTensor` cache | Queries Rust `supported_ops()` dynamically |
+| `python/cubecl_torch/__init__.py` | Public API & `@torch._dynamo.register_backend("cubecl")` | Thin façade over `compiler.py` & `_cubecl_torch` |
 
 ---
 
@@ -81,7 +81,7 @@ All supported ATen operators are registered in `OpRegistry::with_default_ops()` 
 | **Reductions & Norm** | `sum.dim_IntList`, `mean.dim`, `amax`, `any.dim`, `cumsum`, `rms_norm` | 5-op `F.rms_norm` peephole-fused into single shared-memory kernel |
 | **Creation & Indexing** | `full`, `full_like`, `scalar_tensor`, `arange.start_step`, `embedding`, `gather`, `scatter.value`, `index_select`, `index.Tensor`, `index_put` | Deterministic row accumulation for `embedding_dense_backward`; two-index accumulation is rejected |
 
-Pure view/metadata passthrough ops (`aten.detach.default`, `aten.alias.default`, `aten.clone.default`, `aten.lift_fresh_copy.default`) are zero-cost slot aliases in `python/torch_cubecl/compiler.py`.
+Pure view/metadata passthrough ops (`aten.detach.default`, `aten.alias.default`, `aten.clone.default`, `aten.lift_fresh_copy.default`) are zero-cost slot aliases in `python/cubecl_torch/compiler.py`.
 
 ---
 

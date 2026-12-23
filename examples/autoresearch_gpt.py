@@ -24,7 +24,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-import torch_cubecl
+import cubecl_torch
 
 # Built-in self-contained Rust code corpus so the example runs out of the box with zero external files.
 DEFAULT_CORPUS = """\
@@ -386,8 +386,8 @@ def main() -> None:
     args = parser.parse_args()
 
     torch.manual_seed(42)
-    backend_name = torch_cubecl.active_backend_name("auto")
-    print(f"CubeCL backend: {backend_name} ({len(torch_cubecl.supported_ops())} native ATen ops)")
+    backend_name = cubecl_torch.active_backend_name("auto")
+    print(f"CubeCL backend: {backend_name} ({len(cubecl_torch.supported_ops())} native ATen ops)")
 
     tokenizer = ByteTokenizer()
     if args.data_file:

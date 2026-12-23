@@ -6,9 +6,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-import torch_cubecl
-from torch_cubecl import _cubecl_torch
-from torch_cubecl.compiler import CubeCLCompiler
+import cubecl_torch
+from cubecl_torch import _cubecl_torch
+from cubecl_torch.compiler import CubeCLCompiler
 
 
 def _compile(fn):

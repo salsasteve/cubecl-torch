@@ -18,7 +18,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-import torch_cubecl
+import cubecl_torch
 
 
 def make_spiral_dataset(
@@ -68,7 +68,7 @@ def main() -> None:
     args = parser.parse_args()
 
     torch.manual_seed(0)
-    print(f"CubeCL backend: {torch_cubecl.active_backend_name('auto')}")
+    print(f"CubeCL backend: {cubecl_torch.active_backend_name('auto')}")
 
     x, y = make_spiral_dataset(n_per_class=128, n_classes=4)
     model = SpiralMLP(hidden=args.hidden, n_classes=4)

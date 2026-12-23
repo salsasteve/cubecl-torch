@@ -19,7 +19,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-import torch_cubecl
+import cubecl_torch
 
 
 def bench(fn, args, warmup: int = 3, iters: int = 15) -> float:
@@ -76,8 +76,8 @@ def main() -> None:
     args = parser.parse_args()
 
     print(
-        f"CubeCL backend: {torch_cubecl.active_backend_name('auto')} "
-        f"({len(torch_cubecl.supported_ops())} native ATen ops)\n"
+        f"CubeCL backend: {cubecl_torch.active_backend_name('auto')} "
+        f"({len(cubecl_torch.supported_ops())} native ATen ops)\n"
     )
     print(f"{'Workload':42s} | {'CPU (ms)':>9s} | {'CubeCL (ms)':>11s} | {'Speedup':>8s}")
     print("-" * 80)

@@ -19,7 +19,7 @@ from torch._dynamo.backends.common import aot_autograd
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
 import torch.nn.functional as F
-from torch_cubecl import _cubecl_torch
+from cubecl_torch import _cubecl_torch
 
 
 # --- Custom PyTorch ops for fused O(1)-VRAM FlashAttention forward & backward ---
