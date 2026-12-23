@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+concurrency:
+  group: pypi-publish
+  cancel-in-progress: false
+
+jobs:
+  wheels:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64-vulkan
+            os: ubuntu-24.04
+            target: x86_64
+            maturin_args: --release --out dist
+          - name: macos-arm64-metal
+            os: macos-15
+            target: aarch64
+            maturin_args: --release --no-default-features --features metal --out dist
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Vulkan software driver
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          enable-cache: false
+      - name: Build wheel (${{ matrix.name }})
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: auto
+          args: ${{ matrix.maturin_args }}
+      - name: Install and test wheel
+        run: |
+          uv venv
+          uv pip install pytest numpy torch dist/*.whl
+          uv run --no-sync python -c "import cubecl_torch; print(cubecl_torch.compiled_backends())"
+          uv run --no-sync pytest -q
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.name }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  publish:
+    needs: wheels
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Download wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+      - name: Check release version
+        run: |
+          python - <<'PY'
+          import os
+          import tomllib
+
+          with open("pyproject.toml", "rb") as f:
+              python_version = tomllib.load(f)["project"]["version"]
+          with open("Cargo.toml", "rb") as f:
+              rust_version = tomllib.load(f)["package"]["version"]
+          tag = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          assert python_version == rust_version, (python_version, rust_version)
+          assert tag == python_version, f"tag {tag!r} does not match package version {python_version!r}"
+          PY
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          enable-cache: false
+      - name: Check wheel metadata
+        run: uvx twine check dist/*
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
